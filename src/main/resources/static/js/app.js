@@ -1,0 +1,223 @@
+/**
+ * app.js - Main client-side router & event handler for index.html
+ * Handles LAN receiver/host routing, Signaling Send/Receive tabs, and hash detection.
+ */
+document.addEventListener('DOMContentLoaded', async () => {
+    const toast = document.getElementById('toast');
+    function showToast(msg) {
+        if (!toast) return;
+        toast.innerText = msg;
+        toast.classList.add('show');
+        setTimeout(() => toast.classList.remove('show'), 2000);
+    }
+
+    // Check protocol warning for Web Crypto
+    if (window.location.protocol === 'http:' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1' &&
+        window.location.hostname !== '[::1]') {
+        const warningEl = document.getElementById('https-warning');
+        if (warningEl) warningEl.style.display = 'block';
+    }
+
+    // Tab switching for Signaling mode
+    const tabSend = document.getElementById('tab-send');
+    const tabReceive = document.getElementById('tab-receive');
+    const cardSend = document.getElementById('card-send');
+    const cardReceive = document.getElementById('card-receive');
+
+    function switchTab(tab) {
+        if (tab === 'send') {
+            if (tabSend) tabSend.classList.add('active');
+            if (tabReceive) tabReceive.classList.remove('active');
+            if (cardSend) cardSend.style.display = 'block';
+            if (cardReceive) cardReceive.style.display = 'none';
+        } else {
+            if (tabReceive) tabReceive.classList.add('active');
+            if (tabSend) tabSend.classList.remove('active');
+            if (cardReceive) cardReceive.style.display = 'block';
+            if (cardSend) cardSend.style.display = 'none';
+        }
+    }
+
+    if (tabSend) tabSend.addEventListener('click', () => switchTab('send'));
+    if (tabReceive) tabReceive.addEventListener('click', () => switchTab('receive'));
+
+    // Signaling Sender file picker
+    const wanDropzone = document.getElementById('wan-dropzone');
+    const wanFileInput = document.getElementById('wan-file-input');
+    if (wanDropzone && wanFileInput) {
+        wanDropzone.addEventListener('click', () => wanFileInput.click());
+        wanDropzone.addEventListener('dragover', (e) => { e.preventDefault(); wanDropzone.classList.add('dragover'); });
+        wanDropzone.addEventListener('dragleave', () => wanDropzone.classList.remove('dragover'));
+        wanDropzone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            wanDropzone.classList.remove('dragover');
+            if (e.dataTransfer.files.length > 0) {
+                window.WanSwarm.startSenderFlow(e.dataTransfer.files[0]);
+            }
+        });
+        wanFileInput.addEventListener('change', () => {
+            if (wanFileInput.files.length > 0) {
+                window.WanSwarm.startSenderFlow(wanFileInput.files[0]);
+            }
+        });
+    }
+
+    // Sender Copy & Stop buttons
+    const btnCopyCode = document.getElementById('btn-copy-code');
+    if (btnCopyCode) {
+        btnCopyCode.addEventListener('click', () => {
+            const code = document.getElementById('wan-code-display').innerText;
+            if (code && code !== '---') {
+                navigator.clipboard.writeText(code);
+                showToast('Copied Code: ' + code);
+            }
+        });
+    }
+
+    const btnCopyKey = document.getElementById('btn-copy-key');
+    if (btnCopyKey) {
+        btnCopyKey.addEventListener('click', () => {
+            const key = window.WanSwarm.getActiveSecret();
+            if (key) {
+                navigator.clipboard.writeText(key);
+                showToast('Copied Decryption Key!');
+            }
+        });
+    }
+
+    const btnCopyShareLink = document.getElementById('btn-copy-share-link');
+    if (btnCopyShareLink) {
+        btnCopyShareLink.addEventListener('click', () => {
+            const shareUrl = document.getElementById('wan-share-url').value;
+            if (shareUrl) {
+                navigator.clipboard.writeText(shareUrl);
+                showToast('Copied Share Link!');
+            }
+        });
+    }
+
+    const btnWanStop = document.getElementById('btn-wan-stop');
+    if (btnWanStop) {
+        btnWanStop.addEventListener('click', () => {
+            window.WanSwarm.stopSession(false);
+            if (wanFileInput) wanFileInput.value = '';
+        });
+    }
+
+    // Signaling Receiver controls
+    const btnWanConnect = document.getElementById('btn-wan-connect');
+    const btnWanCancel = document.getElementById('btn-wan-cancel');
+    const btnWanRetry = document.getElementById('btn-wan-retry');
+    const wanCodeInput = document.getElementById('wan-code-input');
+    const wanKeyInput = document.getElementById('wan-key-input');
+    const wanKeyGroup = document.getElementById('wan-key-group');
+
+    function triggerReceiverConnect() {
+        const code = wanCodeInput ? wanCodeInput.value.trim() : '';
+        const key = wanKeyInput ? wanKeyInput.value.trim() : '';
+        if (code) {
+            window.WanSwarm.startReceiverFlow(code, key);
+        }
+    }
+
+    if (btnWanConnect && wanCodeInput) {
+        btnWanConnect.addEventListener('click', triggerReceiverConnect);
+        wanCodeInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') triggerReceiverConnect();
+        });
+    }
+    if (wanKeyInput) {
+        wanKeyInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') triggerReceiverConnect();
+        });
+    }
+    if (btnWanCancel) {
+        btnWanCancel.addEventListener('click', () => {
+            window.WanSwarm.stopSession(false);
+            btnWanCancel.style.display = 'none';
+            if (btnWanRetry) btnWanRetry.style.display = 'inline-flex';
+        });
+    }
+    if (btnWanRetry) {
+        btnWanRetry.addEventListener('click', triggerReceiverConnect);
+    }
+
+    // LAN Receiver join
+    const btnLanJoin = document.getElementById('btn-lan-join');
+    const lanPinInput = document.getElementById('lan-pin-input');
+    if (btnLanJoin && lanPinInput) {
+        btnLanJoin.addEventListener('click', () => {
+            if (window.LanDownloader && window.LanDownloader.joinRoom) {
+                window.LanDownloader.joinRoom();
+            }
+        });
+        lanPinInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && window.LanDownloader && window.LanDownloader.joinRoom) {
+                window.LanDownloader.joinRoom();
+            }
+        });
+    }
+
+    // Detect mode from /api/mode
+    let mode = 'signaling';
+    let isLoopback = false;
+    try {
+        const res = await fetch('/api/mode', { cache: 'no-store' });
+        if (res.ok) {
+            const data = await res.json();
+            mode = data.mode || 'lan';
+            isLoopback = !!data.isLoopback;
+        } else {
+            mode = 'signaling';
+        }
+    } catch (e) {
+        mode = 'signaling';
+    }
+
+    const isHostLoopback = (window.location.hostname === 'localhost' ||
+                            window.location.hostname === '127.0.0.1' ||
+                            window.location.hostname === '[::1]' ||
+                            isLoopback);
+
+    if (mode === 'lan') {
+        const hasSecretHash = window.location.hash && window.location.hash.length > 1;
+
+        if (isHostLoopback && !hasSecretHash) {
+            const hostBanner = document.getElementById('lan-host-banner');
+            if (hostBanner) hostBanner.style.display = 'block';
+        }
+
+        const lanSection = document.getElementById('lan-section');
+        if (lanSection) lanSection.style.display = 'block';
+        const wanSection = document.getElementById('wan-section');
+        if (wanSection) wanSection.style.display = 'none';
+    } else {
+        const lanSection = document.getElementById('lan-section');
+        if (lanSection) lanSection.style.display = 'none';
+        const wanSection = document.getElementById('wan-section');
+        if (wanSection) wanSection.style.display = 'block';
+
+        // Check if receiver URL with #code=...&key=...
+        const { code, key } = window.WanSwarm.parseHashParams();
+        if (code) {
+            switchTab('receive');
+            if (wanCodeInput) wanCodeInput.value = code;
+            if (wanKeyInput && key) wanKeyInput.value = key;
+            if (wanKeyGroup) wanKeyGroup.style.display = key ? 'none' : 'block';
+            const statusEl = document.getElementById('wan-receiver-status');
+            if (statusEl) {
+                statusEl.innerText = key
+                    ? `Detected Code: ${code} with embedded key. Connecting...`
+                    : `Detected Code: ${code}. Enter the Decryption Key to connect.`;
+            }
+            if (key) {
+                window.WanSwarm.startReceiverFlow(code, key);
+            }
+        } else {
+            switchTab('send');
+            if (wanKeyGroup) wanKeyGroup.style.display = 'block';
+        }
+    }
+});
