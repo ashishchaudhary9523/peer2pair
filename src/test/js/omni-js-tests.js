@@ -22,6 +22,7 @@ function assertEq(actual, expected, msg) {
 loadJs('src/main/resources/static/js/sha256-stream.js');
 loadJs('src/main/resources/static/js/connectivity.js');
 loadJs('src/main/resources/static/js/transfer-intel.js');
+loadJs('src/main/resources/static/js/transfer-queue.js');
 
 // 1. SHA-256 streaming vectors (including irregular slice boundaries)
 var vectors = {
@@ -97,6 +98,7 @@ assertEq(JSON.stringify(report).indexOf('SECRET'), -1, 'report has no secrets');
 
 // 5. Transfer Intelligence route decisions, backoff, ETA, proof
 var T = globalThis.TransferIntel;
+var Q = globalThis.TransferQueue;
 var expectedStates = ['QUEUED', 'CONNECTING', 'TRANSFERRING', 'PAUSED', 'RECONNECTING', 'VERIFYING', 'COMPLETED', 'FAILED', 'CANCELLED'];
 for (var stateIndex = 0; stateIndex < expectedStates.length; stateIndex++) {
     var stateName = expectedStates[stateIndex];
@@ -160,5 +162,50 @@ assert(decision.routeLabel.indexOf('Hybrid') >= 0, 'hybrid route label');
 var proof = T.generateTransferProof({ fileName: 'a.bin', totalSize: 1234, fileSha256: 'a'.repeat(64), status: T.STATES.COMPLETED });
 assertEq(proof.verificationResult, 'VERIFIED', 'completed proof');
 assertEq(proof.fileSha256, 'a'.repeat(64), 'proof hash');
+
+// 6. File queue, duplicate handling, compression eligibility, and storage expiry planning
+var queued = Q.addBatch([], [{ name: 'one.txt', size: 10 }, { name: 'two.txt', size: 20 }], 'warn').queue;
+queued = Q.addBatch(queued, [{ name: 'three.txt', size: 30 }], 'warn').queue;
+assertEq(Q.moveItem(queued, queued[1].id, -1)[0].files[0].name, 'three.txt', 'queue reorder moves a batch earlier');
+assertEq(Q.getRunnableItems(queued, 0, 10, false).length, 1, 'queue active concurrency remains bounded');
+assertEq(Q.getRunnableItems(queued, 0, 1, true).length, 0, 'paused queue has no runnable items');
+assertEq(Q.getRunnableItems(queued, 1, 1, false).length, 0, 'active transfer consumes the queue slot');
+var duplicateTarget = { name: 'same.txt', size: 42, hash: 'a'.repeat(64) };
+assertEq(Q.findDuplicate([duplicateTarget], { name: 'SAME.txt', size: 42, hash: 'a'.repeat(64) }).certainty, 'exact', 'duplicate hashes confirm exact matches');
+assertEq(Q.findDuplicate([duplicateTarget], { name: 'same.txt', size: 42, hash: 'b'.repeat(64) }), null, 'different hashes distinguish same name and size');
+assertEq(Q.findDuplicate([duplicateTarget], { name: 'same.txt', size: 42 }).certainty, 'possible', 'name and size warn when hashes are unavailable');
+var duplicateQueue = Q.addBatch([
+    { id: 'existing', files: [duplicateTarget], status: 'queued', paused: false }
+], [{ name: 'same.txt', size: 42 }], 'skip');
+assertEq(duplicateQueue.batch, null, 'skip duplicate policy does not enqueue matching files');
+assertEq(duplicateQueue.skipped.length, 1, 'skip policy reports skipped duplicate');
+var replacedQueue = Q.addBatch([
+    { id: 'existing', files: [duplicateTarget], status: 'queued', paused: false }
+], [{ name: 'same.txt', size: 42 }], 'replace');
+assertEq(replacedQueue.queue.length, 1, 'replace policy removes the queued duplicate');
+assertEq(replacedQueue.queue[0].files[0].name, 'same.txt', 'replace policy queues the replacement');
+assertEq(Q.isCompressionEligible('notes.txt', 'text/plain'), true, 'text files are compression eligible');
+assertEq(Q.isCompressionEligible('movie.mp4', 'video/mp4'), false, 'video compression is skipped');
+assertEq(Q.isCompressionEligible('photo.png', 'application/octet-stream'), false, 'known compressed image extensions are skipped');
+var cleanupPlan = Q.planExpiredCleanup([
+    { transferId: 'expired', expiresAt: 50, opfsName: 'expired.tmp', updatedAt: 900 },
+    { transferId: 'cancelled', state: 'CANCELLED', encCacheName: 'cancelled.tmp', updatedAt: 950 },
+    { transferId: 'active', state: 'TRANSFERRING', updatedAt: 990 }
+], [
+    { name: 'expired.tmp', lastModified: 990 },
+    { name: 'cancelled.tmp', lastModified: 990 },
+    { name: 'old-orphan.tmp', lastModified: 700 },
+    { name: 'recent.tmp', lastModified: 950 }
+], 1000, ['cancelled.tmp'], 100, 10);
+assertEq(cleanupPlan.removedRecords.indexOf('expired') >= 0, true, 'expired journal record is scheduled for cleanup');
+assertEq(cleanupPlan.removedRecords.indexOf('cancelled') >= 0, true, 'cancelled journal record is scheduled for cleanup');
+assertEq(cleanupPlan.removedFiles.indexOf('expired.tmp') >= 0, true, 'linked expired OPFS artifact is scheduled for cleanup');
+assertEq(cleanupPlan.removedFiles.indexOf('old-orphan.tmp') >= 0, true, 'old unreferenced OPFS artifact expires');
+assertEq(cleanupPlan.removedFiles.indexOf('cancelled.tmp'), -1, 'active OPFS artifacts are protected');
+assertEq(cleanupPlan.removedFiles.indexOf('recent.tmp'), -1, 'recent unreferenced OPFS artifact is retained');
+var cancelledCleanup = Q.planExpiredCleanup([
+    { transferId: 'cancelled', state: 'CANCELLED', opfsName: 'cancelled.tmp' }
+], [{ name: 'cancelled.tmp', lastModified: 990 }], 1000, [], 100, 10);
+assertEq(cancelledCleanup.removedFiles.indexOf('cancelled.tmp') >= 0, true, 'cancelled OPFS artifacts are removed when not active');
 
 console.log('ALL JS DIAGNOSTICS & INTELLIGENCE TESTS PASS');

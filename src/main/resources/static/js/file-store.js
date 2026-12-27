@@ -12,7 +12,7 @@
     const TMP_DIR_NAME = 'omnidrop-tmp';
 
     const activeCleanups = new Set();
-    let activeObjectUrl = null;
+    const activeObjectUrls = new Set();
     const TAB_ID = randomId().slice(0, 8);
 
     // Shared OPFS sync-access-handle worker (created lazily)
@@ -722,10 +722,8 @@
     }
 
     function revokeActiveObjectUrl() {
-        if (activeObjectUrl) {
-            URL.revokeObjectURL(activeObjectUrl);
-            activeObjectUrl = null;
-        }
+        for (const url of activeObjectUrls) URL.revokeObjectURL(url);
+        activeObjectUrls.clear();
     }
 
     /**
@@ -738,12 +736,15 @@
             file,
             fileName,
             mimeType,
+            files,
             autoClick = true,
             onClear
         } = opts;
 
         revokeActiveObjectUrl();
-        activeObjectUrl = URL.createObjectURL(file);
+        const saveFiles = Array.isArray(files) && files.length > 0
+            ? files
+            : [{ file, fileName, mimeType }];
 
         const existing = document.getElementById(containerId);
         if (existing) existing.remove();
@@ -752,26 +753,35 @@
         actions.id = containerId;
         actions.style.cssText = 'margin-top:16px;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;';
 
-        const downloadLink = document.createElement('a');
-        downloadLink.href = activeObjectUrl;
-        downloadLink.download = fileName;
-        downloadLink.textContent = `Save ${fileName}`;
-        downloadLink.style.cssText =
-            'display:inline-flex;align-items:center;justify-content:center;padding:12px 18px;border-radius:8px;background:#03dac6;color:#000;text-decoration:none;font-weight:700;cursor:pointer;';
-        actions.appendChild(downloadLink);
+        const shareFiles = [];
+        const downloadLinks = [];
+        for (const entry of saveFiles) {
+            const entryName = entry.fileName || fileName || 'shared-file';
+            const entryMime = entry.mimeType || mimeType || 'application/octet-stream';
+            const url = URL.createObjectURL(entry.file);
+            activeObjectUrls.add(url);
+            const downloadLink = document.createElement('a');
+            downloadLink.href = url;
+            downloadLink.download = entryName;
+            downloadLink.textContent = `Save ${entry.label || entryName}`;
+            downloadLink.style.cssText =
+                'display:inline-flex;align-items:center;justify-content:center;padding:12px 18px;border-radius:8px;background:#03dac6;color:#000;text-decoration:none;font-weight:700;cursor:pointer;';
+            actions.appendChild(downloadLink);
+            downloadLinks.push(downloadLink);
+            shareFiles.push(entry.file instanceof File
+                ? entry.file
+                : new File([entry.file], entryName, { type: entryMime }));
+        }
 
         try {
-            const shareFile = file instanceof File
-                ? file
-                : new File([file], fileName, { type: mimeType || 'application/octet-stream' });
-            if (navigator.canShare && navigator.canShare({ files: [shareFile] })) {
+            if (navigator.canShare && navigator.canShare({ files: shareFiles })) {
                 const shareBtn = document.createElement('button');
                 shareBtn.type = 'button';
                 shareBtn.textContent = 'Share / Save to Photos';
                 shareBtn.style.cssText =
                     'padding:12px 18px;border-radius:8px;border:1px solid #03dac6;background:transparent;color:#03dac6;font-weight:700;cursor:pointer;';
                 shareBtn.addEventListener('click', () => {
-                    navigator.share({ files: [shareFile], title: fileName }).catch(() => {});
+                    navigator.share({ files: shareFiles, title: fileName || shareFiles[0].name }).catch(() => {});
                 });
                 actions.appendChild(shareBtn);
             }
@@ -797,7 +807,7 @@
         (container || document.body).appendChild(actions);
 
         if (autoClick) {
-            downloadLink.click();
+            if (downloadLinks.length === 1) downloadLinks[0].click();
         }
     }
 

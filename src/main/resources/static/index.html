@@ -63,9 +63,34 @@
                 <!-- Send Card -->
                 <div id="card-send">
                     <div class="dropzone" id="wan-dropzone">
-                        <p class="primary-text">Choose or Drop a File</p>
+                        <p class="primary-text">Choose or Drop Files</p>
                         <p>Zero file bytes uploaded to the server</p>
-                        <input type="file" id="wan-file-input" style="display:none;">
+                        <input type="file" id="wan-file-input" multiple style="display:none;">
+                        <input type="file" id="wan-folder-input" webkitdirectory directory multiple style="display:none;">
+                    </div>
+                    <div class="btn-group">
+                        <button class="btn btn-secondary" id="btn-wan-choose-files" type="button">Add Files</button>
+                        <button class="btn btn-secondary" id="btn-wan-choose-folder" type="button">Add Folder</button>
+                    </div>
+                    <div id="wan-queue-panel" class="peer-box">
+                        <strong>Transfer queue</strong>
+                        <div style="font-size:12px;color:#aaa;margin:6px 0;">One share batch runs at a time. Stop the active share before starting the next batch.</div>
+                        <label style="display:flex;align-items:center;gap:8px;margin:8px 0;color:#ccc;font-size:12px;">
+                            <input type="checkbox" id="wan-compression-toggle">
+                            Gzip compress eligible files when smaller (images, audio/video, and archives are skipped)
+                        </label>
+                        <label class="field-label" for="wan-duplicate-policy">Duplicate files in the queue</label>
+                        <select id="wan-duplicate-policy" style="width:100%;padding:8px;background:#141414;color:#fff;border:1px solid #444;border-radius:6px;">
+                            <option value="warn">Warn and keep both</option>
+                            <option value="skip">Skip duplicates</option>
+                            <option value="replace">Replace queued duplicate</option>
+                        </select>
+                        <ul id="wan-transfer-queue" style="padding-left:20px;"></ul>
+                        <div class="btn-group">
+                            <button class="btn btn-primary" id="btn-wan-start-queue" type="button">Start Next Batch</button>
+                            <button class="btn btn-secondary" id="btn-wan-pause-queue" type="button">Pause Queue</button>
+                        </div>
+                        <div class="status" id="wan-queue-status">No files queued.</div>
                     </div>
 
                     <div id="wan-sender-details" style="display:none;">
@@ -184,11 +209,12 @@
     <script src="js/sha256-stream.js?v=20261227e"></script>
     <script src="js/connectivity.js?v=20261227e"></script>
     <script src="js/transfer-intel.js?v=20261227f"></script>
-    <script src="js/transfer-journal.js?v=20261227e"></script>
-    <script src="js/file-store.js?v=20261227e"></script>
+    <script src="js/transfer-queue.js?v=20261227g"></script>
+    <script src="js/transfer-journal.js?v=20261227g"></script>
+    <script src="js/file-store.js?v=20261227g"></script>
     <script src="js/qr-mini.js?v=20261227e"></script>
-    <script src="js/wan-swarm.js?v=20261227f"></script>
+    <script src="js/wan-swarm.js?v=20261227g"></script>
     <script src="js/lan-downloader.js?v=20261227e"></script>
-    <script src="js/app.js?v=20261227f"></script>
+    <script src="js/app.js?v=20261227g"></script>
 </body>
 </html>

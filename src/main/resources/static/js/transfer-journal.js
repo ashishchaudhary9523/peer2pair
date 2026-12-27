@@ -164,20 +164,24 @@
     /** Prunes expired journal records and orphaned OPFS temp files older than TTL. */
     async function cleanupExpiredArtifacts(now, activeNames) {
         const ts = now || Date.now();
-        const active = new Set(activeNames || []);
-        const removedRecords = await pruneExpired(ts);
+        const entries = await listTransfers();
+        const files = global.FileStore && typeof global.FileStore.listTempFiles === 'function'
+            ? await global.FileStore.listTempFiles()
+            : [];
+        const plan = global.TransferQueue
+            ? global.TransferQueue.planExpiredCleanup(entries, files, ts, activeNames, DEFAULT_TTL_MS, MAX_ENTRIES)
+            : { removedRecords: [], removedFiles: [] };
+        const removedRecords = [];
+        for (const id of plan.removedRecords) {
+            if (await deleteTransfer(id)) removedRecords.push(id);
+        }
         const removedFiles = [];
-        if (global.FileStore && typeof global.FileStore.listTempFiles === 'function') {
-            const files = await global.FileStore.listTempFiles();
-            for (const file of files) {
-                if (active.has(file.name)) continue;
-                // Only remove files with a known timestamp older than TTL; never guess.
-                if (file.lastModified && (ts - file.lastModified > DEFAULT_TTL_MS)) {
-                    if (await global.FileStore.removeTempFile(file.name)) removedFiles.push(file.name);
-                }
+        if (global.FileStore && typeof global.FileStore.removeTempFile === 'function') {
+            for (const name of plan.removedFiles) {
+                if (await global.FileStore.removeTempFile(name)) removedFiles.push(name);
             }
         }
-        return { removedRecords: Array.from(removedRecords), removedFiles };
+        return { removedRecords, removedFiles };
     }
 
     global.TransferJournal = {

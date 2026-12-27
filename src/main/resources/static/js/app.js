@@ -11,6 +11,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         setTimeout(() => toast.classList.remove('show'), 2000);
     }
 
+    if (window.TransferJournal) {
+        try {
+            const cleanup = await window.TransferJournal.cleanupExpiredArtifacts();
+            if (cleanup.removedFiles.length > 0) {
+                console.info(`[OmniDrop] Removed ${cleanup.removedFiles.length} expired temporary file(s).`);
+            }
+        } catch (err) {
+            console.warn('[OmniDrop] Expired temporary files could not be fully cleaned:', err);
+        }
+    }
+
     // Check protocol warning for Web Crypto
     if (window.location.protocol === 'http:' &&
         window.location.hostname !== 'localhost' &&
@@ -46,6 +57,78 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Signaling Sender file picker
     const wanDropzone = document.getElementById('wan-dropzone');
     const wanFileInput = document.getElementById('wan-file-input');
+    const wanFolderInput = document.getElementById('wan-folder-input');
+    const wanFileQueue = [];
+    let wanQueuePaused = false;
+    const queueList = document.getElementById('wan-transfer-queue');
+    const queueStatus = document.getElementById('wan-queue-status');
+    const startQueueButton = document.getElementById('btn-wan-start-queue');
+    const pauseQueueButton = document.getElementById('btn-wan-pause-queue');
+    const duplicatePolicy = document.getElementById('wan-duplicate-policy');
+    const compressionToggle = document.getElementById('wan-compression-toggle');
+
+    function renderFileQueue() {
+        if (!queueList) return;
+        queueList.replaceChildren();
+        wanFileQueue.forEach((item, index) => {
+            const row = document.createElement('li');
+            row.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:8px 0;';
+            const names = item.files.map((file) => file.webkitRelativePath || file.name);
+            const summary = document.createElement('span');
+            summary.style.cssText = 'flex:1;min-width:120px;';
+            summary.textContent = `${item.paused ? 'Paused' : 'Queued'} • ${names.length} file(s) • ${names.slice(0, 2).join(', ')}${names.length > 2 ? ', …' : ''}`;
+            row.appendChild(summary);
+            const addAction = (label, action, disabled) => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = label;
+                button.disabled = !!disabled;
+                button.addEventListener('click', action);
+                row.appendChild(button);
+            };
+            addAction('↑', () => {
+                const moved = window.TransferQueue.moveItem(wanFileQueue, item.id, -1);
+                wanFileQueue.splice(0, wanFileQueue.length, ...moved);
+                renderFileQueue();
+            }, index === 0);
+            addAction('↓', () => {
+                const moved = window.TransferQueue.moveItem(wanFileQueue, item.id, 1);
+                wanFileQueue.splice(0, wanFileQueue.length, ...moved);
+                renderFileQueue();
+            }, index === wanFileQueue.length - 1);
+            addAction(item.paused ? 'Resume' : 'Pause', () => {
+                item.paused = !item.paused;
+                renderFileQueue();
+            });
+            addAction('Remove', () => {
+                wanFileQueue.splice(index, 1);
+                renderFileQueue();
+            });
+            queueList.appendChild(row);
+        });
+        if (queueStatus && !queueStatus.textContent.startsWith('Duplicate')) {
+            queueStatus.textContent = wanFileQueue.length ? `${wanFileQueue.length} batch(es) queued.` : 'No files queued.';
+        }
+        if (startQueueButton) startQueueButton.disabled = wanFileQueue.length === 0;
+        if (pauseQueueButton) pauseQueueButton.textContent = wanQueuePaused ? 'Resume Queue' : 'Pause Queue';
+    }
+
+    function addFilesToQueue(fileList) {
+        const files = Array.from(fileList || []);
+        if (!files.length) return;
+        const result = window.TransferQueue.addBatch(
+            wanFileQueue,
+            files,
+            duplicatePolicy ? duplicatePolicy.value : 'warn'
+        );
+        wanFileQueue.splice(0, wanFileQueue.length, ...result.queue);
+        renderFileQueue();
+        if (queueStatus && result.duplicates.length) {
+            const exact = result.duplicates.filter((duplicate) => duplicate.certainty === 'exact').length;
+            queueStatus.textContent = `Duplicate ${exact ? 'match' : 'name/size match'} detected. Policy: ${duplicatePolicy ? duplicatePolicy.value : 'warn'}; ${result.skipped.length} skipped.`;
+        }
+    }
+
     if (wanDropzone && wanFileInput) {
         wanDropzone.addEventListener('click', () => wanFileInput.click());
         wanDropzone.addEventListener('dragover', (e) => { e.preventDefault(); wanDropzone.classList.add('dragover'); });
@@ -53,16 +136,59 @@ document.addEventListener('DOMContentLoaded', async () => {
         wanDropzone.addEventListener('drop', (e) => {
             e.preventDefault();
             wanDropzone.classList.remove('dragover');
-            if (e.dataTransfer.files.length > 0) {
-                window.WanSwarm.startSenderFlow(e.dataTransfer.files[0]);
-            }
+            addFilesToQueue(e.dataTransfer.files);
         });
         wanFileInput.addEventListener('change', () => {
-            if (wanFileInput.files.length > 0) {
-                window.WanSwarm.startSenderFlow(wanFileInput.files[0]);
+            addFilesToQueue(wanFileInput.files);
+            wanFileInput.value = '';
+        });
+    }
+    const chooseFilesButton = document.getElementById('btn-wan-choose-files');
+    if (chooseFilesButton && wanFileInput) chooseFilesButton.addEventListener('click', () => wanFileInput.click());
+    const chooseFolderButton = document.getElementById('btn-wan-choose-folder');
+    if (chooseFolderButton && wanFolderInput) {
+        chooseFolderButton.addEventListener('click', () => wanFolderInput.click());
+        wanFolderInput.addEventListener('change', () => {
+            addFilesToQueue(wanFolderInput.files);
+            wanFolderInput.value = '';
+        });
+    }
+    if (pauseQueueButton) {
+        pauseQueueButton.addEventListener('click', () => {
+            wanQueuePaused = !wanQueuePaused;
+            renderFileQueue();
+        });
+    }
+    if (startQueueButton) {
+        startQueueButton.addEventListener('click', async () => {
+            const runnable = window.TransferQueue.getRunnableItems(
+                wanFileQueue,
+                window.WanSwarm.isSenderActive() ? 1 : 0,
+                window.TransferQueue.MAX_ACTIVE_TRANSFERS,
+                wanQueuePaused
+            );
+            if (!runnable.length) {
+                if (queueStatus) queueStatus.textContent = wanQueuePaused
+                    ? 'Queue is paused.'
+                    : 'Stop the active share or resume a queued batch before starting another.';
+                return;
+            }
+            const batch = runnable[0];
+            if (queueStatus) queueStatus.textContent = 'Preparing queued batch...';
+            const started = await window.WanSwarm.startSenderFlow(
+                batch.files,
+                !!(compressionToggle && compressionToggle.checked)
+            );
+            if (started) {
+                const index = wanFileQueue.findIndex((item) => item.id === batch.id);
+                if (index >= 0) wanFileQueue.splice(index, 1);
+                renderFileQueue();
+            } else if (queueStatus) {
+                queueStatus.textContent = 'Batch could not start; it remains queued.';
             }
         });
     }
+    renderFileQueue();
 
     // Sender Copy & Stop buttons
     const btnCopyCode = document.getElementById('btn-copy-code');

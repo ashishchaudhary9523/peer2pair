@@ -28,6 +28,7 @@
     let activeSecret = null;
     let activeRoomHash = null;
     let activeFile = null;
+    let senderStarting = false;
     let activeManifest = null;
     let iceServers = [];
 
@@ -128,6 +129,12 @@
                 transferId: activeTransferId,
                 mode: 'swarm',
                 fileName: activeManifest.fileName,
+                files: activeManifest.files || [{
+                    fileName: activeManifest.fileName,
+                    relativePath: activeManifest.fileName,
+                    originalSize: activeManifest.totalSize,
+                    size: activeManifest.totalSize
+                }],
                 totalSize: activeManifest.totalSize,
                 chunkSize: activeManifest.chunkSize,
                 totalChunks: activeManifest.totalChunks,
@@ -693,19 +700,86 @@
 
     // --- Sender Flow ---
 
-    async function startSenderFlow(file) {
-        if (!window.crypto || !window.crypto.subtle) {
-            setSenderStatus('Web Crypto unavailable. Open over localhost or HTTPS.');
-            return;
+    async function prepareSenderBundle(files, compressionEnabled) {
+        const parts = [];
+        const entries = [];
+        const compressionNotes = [];
+        let offset = 0;
+        const originalSize = files.reduce((total, file) => total + file.size, 0);
+
+        for (const file of files) {
+            let payload = file;
+            let compression = null;
+            if (compressionEnabled && global.TransferQueue.isCompressionEligible(file.name, file.type)) {
+                if (typeof CompressionStream === 'function') {
+                    try {
+                        const compressed = await new Response(
+                            file.stream().pipeThrough(new CompressionStream('gzip'))
+                        ).blob();
+                        if (compressed.size < file.size) {
+                            payload = compressed;
+                            compression = 'gzip';
+                        } else {
+                            compressionNotes.push(`${file.name}: gzip was not smaller`);
+                        }
+                    } catch (err) {
+                        console.warn(`[OmniDrop] Compression failed for ${file.name}; sending original bytes.`, err);
+                        compressionNotes.push(`${file.name}: gzip failed; original sent`);
+                    }
+                } else {
+                    compressionNotes.push(`${file.name}: gzip unavailable; original sent`);
+                }
+            }
+
+            const entry = {
+                fileName: file.name || 'shared-file',
+                relativePath: file.webkitRelativePath || file.name || 'shared-file',
+                mimeType: file.type || 'application/octet-stream',
+                offset,
+                size: payload.size,
+                originalSize: file.size,
+                compression
+            };
+            entries.push(entry);
+            parts.push(payload);
+            offset += payload.size;
         }
 
-        await stopSession(true);
+        return {
+            file: new Blob(parts, { type: 'application/octet-stream' }),
+            files: entries,
+            originalSize,
+            compressionNotes
+        };
+    }
+
+    async function startSenderFlow(fileSelection, compressionEnabled) {
+        if (!window.crypto || !window.crypto.subtle) {
+            setSenderStatus('Web Crypto unavailable. Open over localhost or HTTPS.');
+            return false;
+        }
+        if (senderStarting || (currentRole && !cancelled)) {
+            setSenderStatus('Stop the active transfer before starting another queued batch.');
+            return false;
+        }
+        const files = Array.from(Array.isArray(fileSelection) ? fileSelection : [fileSelection]).filter(Boolean);
+        if (!files.length) {
+            setSenderStatus('Choose at least one file to share.');
+            return false;
+        }
+
+        senderStarting = true;
+        try {
+            await stopSession(true);
+        } catch (err) {
+            senderStarting = false;
+            setSenderStatus('Could not prepare the share: ' + ((err && err.message) || err));
+            return false;
+        }
         cancelled = false;
         currentRole = 'sender';
-        activeFile = file;
         activeCode = generateJoinCode();
         activeSecret = generateBase64UrlSecret();
-        activeRoomHash = await computeRoomHash(activeSecret);
 
         const baseIVBytes = new Uint8Array(12);
         crypto.getRandomValues(baseIVBytes);
@@ -718,32 +792,46 @@
         const senderFileSize = document.getElementById('wan-file-size');
         const qrCanvas = document.getElementById('wan-qr-canvas');
 
-        const shareUrl = `${window.location.origin}/#code=${encodeURIComponent(activeCode)}&key=${encodeURIComponent(activeSecret)}`;
-        if (codeDisplay) codeDisplay.innerText = activeCode;
-        if (keyDisplay) keyDisplay.innerText = activeSecret;
-        if (shareUrlInput) shareUrlInput.value = shareUrl;
-        if (senderFileName) senderFileName.innerText = file.name;
-        if (senderFileSize) senderFileSize.innerText = formatBytes(file.size);
-        if (senderDetails) senderDetails.style.display = 'block';
-
-        if (qrCanvas && window.QRCodeMini) {
-            window.QRCodeMini.drawCanvas(shareUrl, qrCanvas, { scale: 4, margin: 2 });
-        }
-
-        setSenderStatus('Preparing encrypted chunk index (zero bytes leave your browser)...');
-
         try {
-            await initCryptoWorker(activeSecret, baseIVBytes);
+            const roomHash = await computeRoomHash(activeSecret);
+            if (cancelled) return false;
+            activeRoomHash = roomHash;
+            const bundle = await prepareSenderBundle(files, !!compressionEnabled);
+            if (cancelled) return false;
+            const fileName = bundle.files.length === 1 ? bundle.files[0].fileName : `${bundle.files.length} files`;
+            const mimeType = bundle.files.length === 1 ? bundle.files[0].mimeType : 'application/octet-stream';
+            const shareUrl = `${window.location.origin}/#code=${encodeURIComponent(activeCode)}&key=${encodeURIComponent(activeSecret)}`;
+            if (codeDisplay) codeDisplay.innerText = activeCode;
+            if (keyDisplay) keyDisplay.innerText = activeSecret;
+            if (shareUrlInput) shareUrlInput.value = shareUrl;
+            if (senderFileName) senderFileName.innerText = fileName;
+            if (senderFileSize) {
+                const compressionText = bundle.file.size < bundle.originalSize
+                    ? ` (${formatBytes(bundle.originalSize)} before compression)`
+                    : '';
+                senderFileSize.innerText = `${formatBytes(bundle.file.size)}${compressionText}`;
+            }
+            if (senderDetails) senderDetails.style.display = 'block';
+            if (qrCanvas && window.QRCodeMini) {
+                window.QRCodeMini.drawCanvas(shareUrl, qrCanvas, { scale: 4, margin: 2 });
+            }
 
-            const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / CHUNK_SIZE);
+            activeFile = bundle.file;
+            setSenderStatus(bundle.compressionNotes.length
+                ? `Preparing ${fileName}. ${bundle.compressionNotes.join('; ')}`
+                : `Preparing encrypted chunk index for ${fileName}...`);
+            await initCryptoWorker(activeSecret, baseIVBytes);
+            if (cancelled) return false;
+
+            const totalChunks = bundle.file.size === 0 ? 0 : Math.ceil(bundle.file.size / CHUNK_SIZE);
             const chunkHashes = new Array(totalChunks);
 
             // Lazily hash slices one at a time without loading the whole file into heap RAM
             for (let i = 0; i < totalChunks; i++) {
-                if (cancelled) return;
+                if (cancelled) return false;
                 const start = i * CHUNK_SIZE;
-                const end = Math.min(start + CHUNK_SIZE, file.size);
-                const sliceBuf = await file.slice(start, end).arrayBuffer();
+                const end = Math.min(start + CHUNK_SIZE, bundle.file.size);
+                const sliceBuf = await bundle.file.slice(start, end).arrayBuffer();
                 chunkHashes[i] = await sha256Hex(sliceBuf);
                 if (i > 0 && i % 64 === 0) {
                     setSenderStatus(`Hashing chunk ${i} of ${totalChunks}...`);
@@ -751,10 +839,10 @@
             }
 
             // True full-file SHA-256 for every size, streamed in bounded slices (O(1) RAM)
-            let fileSha256 = null;
-            if (file.size > 0 && window.Sha256Stream) {
+            let fileSha256;
+            if (window.Sha256Stream) {
                 const hasher = new window.Sha256Stream();
-                const reader = file.stream().getReader();
+                const reader = bundle.file.stream().getReader();
                 try {
                     while (true) {
                         const { done, value } = await reader.read();
@@ -769,20 +857,25 @@
                     reader.releaseLock();
                 }
                 fileSha256 = hasher.hex();
+            } else {
+                throw new Error('Streaming SHA-256 unavailable; file integrity cannot be prepared.');
             }
+            if (cancelled) return false;
 
             console.log('[OmniDrop] Sender manifest ready', {
-                fileName: file.name || 'shared-file',
-                totalSize: file.size,
+                fileName,
+                totalSize: bundle.file.size,
                 chunkSize: CHUNK_SIZE,
                 totalChunks,
                 fileSha256
             });
 
             activeManifest = {
-                fileName: file.name || 'shared-file',
-                mimeType: file.type || 'application/octet-stream',
-                totalSize: file.size,
+                fileName,
+                mimeType,
+                files: bundle.files,
+                originalSize: bundle.originalSize,
+                totalSize: bundle.file.size,
                 chunkSize: CHUNK_SIZE,
                 totalChunks,
                 baseIV: uint8ToBase64(baseIVBytes),
@@ -795,14 +888,29 @@
             isSeeding = true;
 
             await loadIceConfig(activeRoomHash);
+            if (cancelled) return false;
             connectSignaling(activeRoomHash, 'sender', {
                 fileName: activeManifest.fileName,
-                fileSize: activeManifest.totalSize
+                fileSize: activeManifest.totalSize,
+                fileCount: activeManifest.files.length
             });
             startPeriodicTimers();
-            setSenderStatus('Ready! Waiting for receivers to connect...');
+            const compressionText = bundle.compressionNotes.length
+                ? ` ${bundle.compressionNotes.join('; ')}`
+                : '';
+            setSenderStatus(`Ready! Sharing ${fileName} (${bundle.files.length} file(s)). Waiting for receivers.${compressionText}`);
+            return true;
         } catch (err) {
-            setSenderStatus('Failed to prepare file: ' + (err.message || err));
+            const message = (err && (err.message || err.name)) || String(err);
+            try {
+                await stopSession(true);
+            } catch (cleanupErr) {
+                console.error('[OmniDrop] Could not clean up the failed sender setup:', cleanupErr);
+            }
+            setSenderStatus('Failed to prepare the share: ' + message);
+            return false;
+        } finally {
+            senderStarting = false;
         }
     }
 
@@ -1443,6 +1551,11 @@
     }
 
     async function onReceiverManifest(manifest) {
+        if (!manifest || typeof manifest !== 'object') {
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] The sender provided an invalid file manifest. No data was accepted.`);
+            return;
+        }
         if (currentRole === 'receiver' && activeManifest && activeOutputStore
                 && activeManifest.fileSha256 === manifest.fileSha256
                 && activeManifest.totalSize === manifest.totalSize
@@ -1451,6 +1564,63 @@
             scheduleRequests();
             return;
         }
+        const validSize = Number.isSafeInteger(manifest.totalSize) && manifest.totalSize >= 0;
+        const validChunks = Number.isSafeInteger(manifest.chunkSize) && manifest.chunkSize > 0
+            && Number.isSafeInteger(manifest.totalChunks) && manifest.totalChunks >= 0
+            && manifest.totalChunks === (manifest.totalSize === 0 ? 0 : Math.ceil(manifest.totalSize / manifest.chunkSize))
+            && Array.isArray(manifest.chunkHashes) && manifest.chunkHashes.length === manifest.totalChunks
+            && manifest.chunkHashes.every((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/i.test(hash));
+        if (!validSize || !validChunks || !/^[a-f0-9]{64}$/i.test(manifest.fileSha256 || '')) {
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] The sender provided an invalid file manifest. No data was accepted.`);
+            return;
+        }
+
+        let uncompressedSize = manifest.totalSize;
+        if (Array.isArray(manifest.files)) {
+            let expectedOffset = 0;
+            uncompressedSize = 0;
+            const validFiles = manifest.files.length > 0 && manifest.files.every((entry) => {
+                const valid = entry
+                    && typeof entry.fileName === 'string' && entry.fileName.length > 0
+                    && typeof entry.relativePath === 'string' && entry.relativePath.length > 0
+                    && Number.isSafeInteger(entry.offset) && entry.offset === expectedOffset
+                    && Number.isSafeInteger(entry.size) && entry.size >= 0
+                    && Number.isSafeInteger(entry.originalSize) && entry.originalSize >= 0
+                    && (entry.compression === null || entry.compression === 'gzip')
+                    && (entry.compression !== null || entry.size === entry.originalSize);
+                if (!valid) return false;
+                expectedOffset += entry.size;
+                uncompressedSize += entry.originalSize;
+                return Number.isSafeInteger(expectedOffset) && Number.isSafeInteger(uncompressedSize);
+            });
+            if (!validFiles || expectedOffset !== manifest.totalSize) {
+                setTransferState(STATES.FAILED);
+                setReceiverStatus(`[${transferState}] The sender's file list is incomplete or inconsistent. No data was accepted.`);
+                return;
+            }
+        }
+        const requiredStorage = Math.max(manifest.totalSize || 0, uncompressedSize);
+        const storageCheck = await global.TransferIntel.checkStorageQuota(requiredStorage);
+        if (cancelled || currentRole !== 'receiver') return;
+        if (storageCheck.available !== null && storageCheck.available < requiredStorage) {
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] Not enough browser storage for this transfer. Free space and retry. ${storageCheck.message}`);
+            const btnRetry = document.getElementById('btn-wan-retry');
+            if (btnRetry) btnRetry.style.display = 'inline-flex';
+            return;
+        }
+        if (requiredStorage > 128 * 1024 * 1024 && !window.FileStore.isOpfsAvailable()) {
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] This large transfer needs OPFS storage. Open OmniDrop over HTTPS or localhost and retry.`);
+            return;
+        }
+        if (!storageCheck.ok && !window.confirm(`${storageCheck.message} Continue with this transfer?`)) {
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] Transfer was not accepted because browser storage may be insufficient.`);
+            return;
+        }
+        if (cancelled || currentRole !== 'receiver') return;
         activeManifest = manifest;
         isFinalizing = false;
         isSeeding = false;
@@ -1856,6 +2026,7 @@
                 backend: activeOutputStore.backend
             });
             await activeOutputStore.verifyFullSha256(finalFile, activeManifest.fileSha256);
+            const receivedFiles = await buildReceivedFiles(finalFile, activeManifest);
 
             isSeeding = true;
             isFinalizing = false;
@@ -1868,21 +2039,22 @@
             const elapsedSec = Math.max(0.1, (Date.now() - downloadStartedAt) / 1000);
             const speed = formatBytes(activeManifest.totalSize / elapsedSec) + '/s';
             const storageLabel = activeOutputStore.mode === 'opfs' ? 'OPFS' : 'Blob';
+            const fileCount = receivedFiles.length;
 
             updateReceiverProgress(
                 100,
                 `Done (${speed}) • ${chunksFromSender} chunks from sender, ${chunksFromPeers} from peers • Seeding`
             );
-            setReceiverStatus(`Verified (${storageLabel}): ${activeManifest.fileName}. Keep this tab open to keep seeding peers.`);
+            setReceiverStatus(`Verified (${storageLabel}): ${fileCount} file(s). Save each file separately; folder paths are listed but browsers do not restore folders automatically. Keep this tab open to seed peers.`);
 
             const slot = document.getElementById('wan-save-slot') || document.getElementById('card-receive');
             window.FileStore.renderSaveActions({
                 container: slot,
                 containerId: 'wan-save-actions',
-                file: finalFile,
+                files: receivedFiles,
                 fileName: activeManifest.fileName,
                 mimeType: activeManifest.mimeType,
-                autoClick: true,
+                autoClick: fileCount === 1,
                 onClear: async () => {
                     const transferId = activeTransferId;
                     await stopSession(true);
@@ -1900,11 +2072,63 @@
             transferFailed = true;
             console.error('[OmniDrop] Finalization/verification failed:', err);
             setTransferState(STATES.FAILED);
-            setReceiverStatus(`[${transferState}] The complete file failed its integrity check. No Save action was enabled.`);
+            const reason = (err && (err.message || err.name)) || 'The complete file could not be verified.';
+            setReceiverStatus(`[${transferState}] ${reason} No Save action was enabled.`);
             await persistSwarmJournal(true);
             const btnRetry = document.getElementById('btn-wan-retry');
             if (btnRetry) btnRetry.style.display = 'inline-flex';
         }
+    }
+
+    async function buildReceivedFiles(finalFile, manifest) {
+        const entries = Array.isArray(manifest.files) && manifest.files.length
+            ? manifest.files
+            : [{
+                fileName: manifest.fileName,
+                relativePath: manifest.fileName,
+                mimeType: manifest.mimeType,
+                offset: 0,
+                size: manifest.totalSize,
+                originalSize: manifest.totalSize,
+                compression: null
+            }];
+        const received = [];
+        for (const entry of entries) {
+            let blob = finalFile.slice(entry.offset, entry.offset + entry.size);
+            if (entry.compression === 'gzip') {
+                if (typeof DecompressionStream !== 'function') {
+                    throw new Error(`This browser cannot decompress ${entry.fileName}; no files were made available to save.`);
+                }
+                const reader = blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+                const chunks = [];
+                let decompressedSize = 0;
+                try {
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        decompressedSize += value.byteLength;
+                        if (decompressedSize > entry.originalSize) {
+                            await reader.cancel();
+                            throw new Error(`Decompressed ${entry.fileName} exceeded its declared size; no files were made available to save.`);
+                        }
+                        chunks.push(value);
+                    }
+                } finally {
+                    reader.releaseLock();
+                }
+                blob = new Blob(chunks, { type: entry.mimeType || 'application/octet-stream' });
+            }
+            if (blob.size !== entry.originalSize) {
+                throw new Error(`The reconstructed ${entry.fileName} has the wrong size; no files were made available to save.`);
+            }
+            received.push({
+                file: new File([blob], entry.fileName, { type: entry.mimeType || 'application/octet-stream' }),
+                fileName: entry.fileName,
+                mimeType: entry.mimeType || 'application/octet-stream',
+                label: entry.relativePath || entry.fileName
+            });
+        }
+        return received;
     }
 
     // --- UI Telemetry & Timers ---
@@ -2071,6 +2295,10 @@
         return activeCode;
     }
 
+    function isSenderActive() {
+        return senderStarting || (currentRole === 'sender' && !cancelled);
+    }
+
     window.addEventListener('online', () => {
         logDiag('info', 'network', 'Browser reports online; resuming connectivity checks');
         if (currentRole && !cancelled && !ws) scheduleSignalingReconnect(activeRoomHash, currentRole, {});
@@ -2099,6 +2327,7 @@
         startSenderFlow,
         startReceiverFlow,
         setForwardingEnabled,
+        isSenderActive,
         stopSession,
         getActiveSecret,
         getActiveCode,
