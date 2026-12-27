@@ -110,12 +110,18 @@
         transferState = state;
         const container = document.getElementById('wan-progress-container');
         if (container) container.setAttribute('data-transfer-state', state);
+        const senderStatus = document.getElementById('wan-sender-status');
+        if (senderStatus && currentRole === 'sender') senderStatus.setAttribute('data-transfer-state', state);
+        const receiverStatus = document.getElementById('wan-receiver-status');
+        if (receiverStatus && currentRole === 'receiver') receiverStatus.setAttribute('data-transfer-state', state);
         const btnPause = document.getElementById('btn-wan-pause');
         if (btnPause) {
             const show = currentRole === 'receiver' && activeManifest
                 && (state === STATES.TRANSFERRING || state === STATES.RECONNECTING || state === STATES.PAUSED);
             btnPause.style.display = show ? 'inline-flex' : 'none';
             btnPause.textContent = state === STATES.PAUSED ? 'Resume' : 'Pause';
+            btnPause.setAttribute('aria-label', state === STATES.PAUSED ? 'Resume WAN transfer' : 'Pause WAN transfer');
+            btnPause.setAttribute('aria-pressed', String(state === STATES.PAUSED));
         }
     }
 
@@ -178,10 +184,20 @@
             for (const [idx, slot] of inFlight.entries()) {
                 if (slot.state === 'requested') inFlight.delete(idx);
             }
-            setTransferState(STATES.PAUSED);
-            setReceiverStatus(`[${transferState}] Paused at ${uniqueHaveCount}/${activeManifest.totalChunks} verified chunks. Temporary copy kept for resume.`);
-            persistSwarmJournal(true);
+            if (!getProcessingCount()) {
+                finishPauseIfIdle();
+            } else {
+                setReceiverStatus(`[${transferState}] Pause requested; finishing ${getProcessingCount()} in-flight chunk(s).`);
+            }
         }
+    }
+
+    function finishPauseIfIdle() {
+        if (!pauseRequested || getProcessingCount() > 0) return false;
+        setTransferState(STATES.PAUSED);
+        setReceiverStatus(`[${transferState}] Paused at ${uniqueHaveCount}/${activeManifest.totalChunks} verified chunks. Temporary copy kept for resume.`);
+        persistSwarmJournal(true);
+        return true;
     }
     const diagLog = global.Connectivity ? global.Connectivity.createDiagnosticLog() : null;
     const overallQuality = global.Connectivity ? global.Connectivity.createQualityTracker() : null;
@@ -410,13 +426,23 @@
         setTimeout(() => toast.classList.remove('show'), 2000);
     }
 
-    function setSenderStatus(text) {
+    function setSenderStatus(text, state) {
         const el = document.getElementById('wan-sender-status');
         if (el) {
-            el.textContent = text;
+            if (state && (currentRole === 'sender' || !currentRole)) setTransferState(state);
+            const visibleState = state || (currentRole === 'sender' ? transferState : STATES.QUEUED);
+            const formatted = text.startsWith(`[${visibleState}]`) ? text : `[${visibleState}] ${text}`;
+            el.setAttribute('data-transfer-state', visibleState);
+            if (el.textContent !== formatted) el.textContent = formatted;
         } else {
             console.warn('[OmniDrop] Missing #wan-sender-status element for:', text);
         }
+    }
+
+    function setSenderQueuedStatus(text, state) {
+        if (currentRole === 'sender' && !cancelled) return false;
+        setSenderStatus(text, state || STATES.QUEUED);
+        return true;
     }
 
     function setReceiverStatus(text) {
@@ -427,7 +453,9 @@
                 : activeOutputStore && activeOutputStore.mode !== 'opfs'
                     ? ' Temporary storage is in memory; this transfer cannot resume after reload.'
                     : '';
-            el.innerText = text + warning;
+            el.setAttribute('data-transfer-state', transferState);
+            const formatted = text + warning;
+            if (el.textContent !== formatted) el.textContent = formatted;
         }
     }
 
@@ -436,7 +464,12 @@
         const fill = document.getElementById('wan-progress-fill');
         const stats = document.getElementById('wan-receiver-stats');
         if (container) container.style.display = 'block';
-        if (fill) fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+        const safePercent = Math.max(0, Math.min(100, percent));
+        if (container) {
+            container.setAttribute('aria-valuenow', String(safePercent));
+            container.setAttribute('aria-valuetext', `${safePercent} percent complete`);
+        }
+        if (fill) fill.style.width = `${safePercent}%`;
         if (stats && statsText !== undefined) stats.innerText = statsText;
     }
 
@@ -682,7 +715,7 @@
 
         if (!silent) {
             if (currentRole === 'sender') {
-                setSenderStatus('Room closed. Select a file to start a new share.');
+                setSenderStatus('Room closed. Select a file to start a new share.', STATES.CANCELLED);
                 const details = document.getElementById('wan-sender-details');
                 if (details) details.style.display = 'none';
             } else {
@@ -788,7 +821,7 @@
 
     async function startSenderFlow(fileSelection, compressionEnabled) {
         if (!window.crypto || !window.crypto.subtle) {
-            setSenderStatus('Web Crypto unavailable. Open over localhost or HTTPS.');
+            setSenderStatus('Web Crypto unavailable. Open over localhost or HTTPS.', STATES.FAILED);
             return false;
         }
         if (senderStarting || (currentRole && !cancelled)) {
@@ -797,7 +830,7 @@
         }
         const files = Array.from(Array.isArray(fileSelection) ? fileSelection : [fileSelection]).filter(Boolean);
         if (!files.length) {
-            setSenderStatus('Choose at least one file to share.');
+            setSenderStatus('Choose at least one file to share.', STATES.QUEUED);
             return false;
         }
 
@@ -806,13 +839,14 @@
             await stopSession(true);
         } catch (err) {
             senderStarting = false;
-            setSenderStatus('Could not prepare the share: ' + ((err && err.message) || err));
+            setSenderStatus('Could not prepare the share: ' + ((err && err.message) || err), STATES.FAILED);
             return false;
         }
         cancelled = false;
         currentRole = 'sender';
         activeCode = generateJoinCode();
         activeSecret = generateBase64UrlSecret();
+        setSenderStatus('Preparing selected files and verifying their hashes...', STATES.VERIFYING);
 
         const baseIVBytes = new Uint8Array(12);
         crypto.getRandomValues(baseIVBytes);
@@ -852,7 +886,7 @@
             activeFile = bundle.file;
             setSenderStatus(bundle.compressionNotes.length
                 ? `Preparing ${fileName}. ${bundle.compressionNotes.join('; ')}`
-                : `Preparing encrypted chunk index for ${fileName}...`);
+                : `Preparing encrypted chunk index for ${fileName}...`, STATES.VERIFYING);
             await initCryptoWorker(activeSecret, baseIVBytes);
             if (cancelled) return false;
 
@@ -931,7 +965,7 @@
             const compressionText = bundle.compressionNotes.length
                 ? ` ${bundle.compressionNotes.join('; ')}`
                 : '';
-            setSenderStatus(`Ready! Sharing ${fileName} (${bundle.files.length} file(s)). Waiting for receivers.${compressionText}`);
+            setSenderStatus(`Ready! Sharing ${fileName} (${bundle.files.length} file(s)). Waiting for receivers.${compressionText}`, STATES.CONNECTING);
             return true;
         } catch (err) {
             const message = (err && (err.message || err.name)) || String(err);
@@ -940,7 +974,7 @@
             } catch (cleanupErr) {
                 console.error('[OmniDrop] Could not clean up the failed sender setup:', cleanupErr);
             }
-            setSenderStatus('Failed to prepare the share: ' + message);
+            setSenderStatus('Failed to prepare the share: ' + message, STATES.FAILED);
             return false;
         } finally {
             senderStarting = false;
@@ -1045,7 +1079,7 @@
                 if (role === 'sender') {
                     setSenderStatus(existing.length > 0
                         ? `Connected! Negotiating with ${existing.length} peer(s)...`
-                        : 'Room open. Share the code or QR link to start sending.');
+                        : 'Room open. Share the code or QR link to start sending.', STATES.CONNECTING);
                 } else {
                     setReceiverStatus(existing.length > 0
                         ? `Joined room. Connecting to ${existing.length} peer(s)...`
@@ -1082,7 +1116,7 @@
                     : errMsg;
                 logDiag('error', 'signaling', explanation, { code: errMsg });
                 if (role === 'sender') {
-                    setSenderStatus(`Error: ${explanation}`);
+                    setSenderStatus(`Error: ${explanation}`, STATES.FAILED);
                 } else {
                     setReceiverStatus(`Error: ${explanation}`);
                 }
@@ -1093,7 +1127,7 @@
             if (ws !== socket) return;
             logDiag('warn', 'signaling', global.Connectivity.explainFailure('SIGNALING_CLOSED'));
             if (role === 'sender') {
-                setSenderStatus('Signaling connection error.');
+                setSenderStatus('Signaling connection error; attempting to reconnect.', STATES.RECONNECTING);
             } else {
                 setReceiverStatus('Signaling connection error.');
                 const btnRetry = document.getElementById('btn-wan-retry');
@@ -1122,6 +1156,8 @@
                 logDiag('error', 'signaling', msg);
                 setReceiverStatus(`[${transferState}] ${msg}`);
                 persistSwarmJournal(true);
+            } else if (reconnectAttempts >= 8 && role === 'sender') {
+                setSenderStatus('Signaling could not reconnect after several attempts. Existing peer connections may continue, but new peers cannot join.', STATES.FAILED);
             }
             return;
         }
@@ -1129,7 +1165,7 @@
         reconnectAttempts++;
         totalReconnects++;
         if (role === 'sender') {
-            setSenderStatus(`Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`);
+            setSenderStatus(`Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`, STATES.RECONNECTING);
         } else if (!isSeeding) {
             if (!pauseRequested && transferState !== STATES.VERIFYING) {
                 setTransferState(STATES.RECONNECTING);
@@ -1563,6 +1599,7 @@
         if (msg.type === 'complete') {
             peer.completed = true;
             renderPeerList();
+            updateSenderStatus();
             return;
         }
 
@@ -1956,12 +1993,18 @@
 
             if (uniqueHaveCount >= activeManifest.totalChunks) {
                 await finalizeReceiverDownload();
+            } else if (pauseRequested) {
+                finishPauseIfIdle();
             } else {
                 scheduleRequests();
             }
         } catch (err) {
             if (inFlight.get(index) === slot) {
                 inFlight.delete(index);
+            }
+            if (pauseRequested) {
+                finishPauseIfIdle();
+                return;
             }
             const reason = (err && (err.message || err.name)) || String(err);
             const attempt = (chunkFailures.get(index) || 0) + 1;
@@ -2222,22 +2265,28 @@
     }
 
     function updateSenderStatus() {
-        if (currentRole !== 'sender' || cancelled) return;
+        if (currentRole !== 'sender' || cancelled
+                || transferState === STATES.FAILED || transferState === STATES.CANCELLED) return;
+        if (transferState === STATES.VERIFYING) return;
+        if (transferState === STATES.RECONNECTING) {
+            setSenderStatus('Signaling is reconnecting; existing peer connections may continue.', STATES.RECONNECTING);
+            return;
+        }
         const allPeers = Array.from(peers.values());
         if (allPeers.length === 0) {
             setSenderStatus(activeManifest
                 ? 'Room open. Share the code or QR link to start sending.'
-                : 'Preparing encrypted chunk index (zero bytes leave your browser)...');
+                : 'Preparing and verifying the selected files...', activeManifest ? STATES.CONNECTING : STATES.VERIFYING);
             return;
         }
         const openPeers = allPeers.filter((p) => p.dc && p.dc.readyState === 'open');
         const activeReceivers = openPeers.filter((p) => !p.completed);
         if (openPeers.length === 0) {
-            setSenderStatus(`Negotiating with ${allPeers.length} peer(s)...`);
+            setSenderStatus(`Negotiating with ${allPeers.length} peer(s)...`, transferState === STATES.RECONNECTING ? STATES.RECONNECTING : STATES.CONNECTING);
         } else if (activeReceivers.length > 0) {
-            setSenderStatus(`Transferring to ${activeReceivers.length} active receiver(s) (${openPeers.length}/${allPeers.length} connected)...`);
+            setSenderStatus(`Transferring to ${activeReceivers.length} active receiver(s) (${openPeers.length}/${allPeers.length} connected)...`, STATES.TRANSFERRING);
         } else {
-            setSenderStatus(`Seeding • ${openPeers.length} peer(s) connected and up to date.`);
+            setSenderStatus(`All current receivers completed. Room remains open for additional peers (${openPeers.length} connected).`, STATES.COMPLETED);
         }
     }
 
@@ -2403,6 +2452,7 @@
         startReceiverFlow,
         setForwardingEnabled,
         isSenderActive,
+        setSenderQueuedStatus,
         stopSession,
         getActiveSecret,
         getActiveCode,

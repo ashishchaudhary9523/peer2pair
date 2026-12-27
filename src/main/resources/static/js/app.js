@@ -38,21 +38,43 @@ document.addEventListener('DOMContentLoaded', async () => {
     const cardReceive = document.getElementById('card-receive');
 
     function switchTab(tab) {
-        if (tab === 'send') {
-            if (tabSend) tabSend.classList.add('active');
-            if (tabReceive) tabReceive.classList.remove('active');
-            if (cardSend) cardSend.style.display = 'block';
-            if (cardReceive) cardReceive.style.display = 'none';
-        } else {
-            if (tabReceive) tabReceive.classList.add('active');
-            if (tabSend) tabSend.classList.remove('active');
-            if (cardReceive) cardReceive.style.display = 'block';
-            if (cardSend) cardSend.style.display = 'none';
+        const sending = tab === 'send';
+        if (tabSend) {
+            tabSend.classList.toggle('active', sending);
+            tabSend.setAttribute('aria-selected', String(sending));
+            tabSend.tabIndex = sending ? 0 : -1;
+        }
+        if (tabReceive) {
+            tabReceive.classList.toggle('active', !sending);
+            tabReceive.setAttribute('aria-selected', String(!sending));
+            tabReceive.tabIndex = sending ? -1 : 0;
+        }
+        if (cardSend) {
+            cardSend.style.display = sending ? 'block' : 'none';
+            cardSend.setAttribute('aria-hidden', String(!sending));
+        }
+        if (cardReceive) {
+            cardReceive.style.display = sending ? 'none' : 'block';
+            cardReceive.setAttribute('aria-hidden', String(sending));
         }
     }
 
     if (tabSend) tabSend.addEventListener('click', () => switchTab('send'));
     if (tabReceive) tabReceive.addEventListener('click', () => switchTab('receive'));
+    [tabSend, tabReceive].filter(Boolean).forEach((tab) => {
+        tab.addEventListener('keydown', (event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const nextTab = event.key === 'Home'
+                ? tabSend
+                : event.key === 'End'
+                    ? tabReceive
+                    : tab === tabSend ? tabReceive : tabSend;
+            if (!nextTab) return;
+            switchTab(nextTab === tabSend ? 'send' : 'receive');
+            nextTab.focus();
+        });
+    });
 
     // Signaling Sender file picker
     const wanDropzone = document.getElementById('wan-dropzone');
@@ -84,6 +106,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 button.textContent = label;
                 button.disabled = !!disabled;
                 button.addEventListener('click', action);
+                if (label === '↑') button.setAttribute('aria-label', `Move batch ${index + 1} up`);
+                else if (label === '↓') button.setAttribute('aria-label', `Move batch ${index + 1} down`);
+                else if (label === 'Remove') button.setAttribute('aria-label', `Remove batch ${index + 1}`);
+                else button.setAttribute('aria-label', `${label} batch ${index + 1}`);
                 row.appendChild(button);
             };
             addAction('↑', () => {
@@ -106,8 +132,24 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
             queueList.appendChild(row);
         });
-        if (queueStatus && !queueStatus.textContent.startsWith('Duplicate')) {
-            queueStatus.textContent = wanFileQueue.length ? `${wanFileQueue.length} batch(es) queued.` : 'No files queued.';
+        const pausedBatches = wanFileQueue.filter((item) => item.paused).length;
+        if (queueStatus) {
+            queueStatus.textContent = wanQueuePaused
+                ? `Queue paused with ${wanFileQueue.length} batch(es) waiting.`
+                : wanFileQueue.length
+                    ? `${wanFileQueue.length} batch(es) queued${pausedBatches ? `; ${pausedBatches} paused` : ''}.`
+                    : 'No files queued.';
+        }
+        if (window.WanSwarm && window.WanSwarm.setSenderQueuedStatus) {
+            const queueState = wanQueuePaused || (wanFileQueue.length > 0 && pausedBatches === wanFileQueue.length)
+                ? 'PAUSED'
+                : 'QUEUED';
+            const senderQueueText = wanQueuePaused
+                ? `Queue paused with ${wanFileQueue.length} batch(es) waiting.`
+                : wanFileQueue.length
+                    ? `${wanFileQueue.length} batch(es) queued${pausedBatches ? `; ${pausedBatches} paused` : ''}.`
+                    : 'No files queued. Select files to create a share.';
+            window.WanSwarm.setSenderQueuedStatus(senderQueueText, queueState);
         }
         if (startQueueButton) startQueueButton.disabled = wanFileQueue.length === 0;
         if (pauseQueueButton) pauseQueueButton.textContent = wanQueuePaused ? 'Resume Queue' : 'Pause Queue';
@@ -131,6 +173,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (wanDropzone && wanFileInput) {
         wanDropzone.addEventListener('click', () => wanFileInput.click());
+        wanDropzone.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                wanFileInput.click();
+            }
+        });
         wanDropzone.addEventListener('dragover', (e) => { e.preventDefault(); wanDropzone.classList.add('dragover'); });
         wanDropzone.addEventListener('dragleave', () => wanDropzone.classList.remove('dragover'));
         wanDropzone.addEventListener('drop', (e) => {

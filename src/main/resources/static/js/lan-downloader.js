@@ -44,6 +44,8 @@
         transferState = state;
         const container = document.getElementById('progress-container');
         if (container) container.setAttribute('data-transfer-state', state);
+        const statusEl = document.getElementById('lan-status');
+        if (statusEl) statusEl.setAttribute('data-transfer-state', state);
     }
 
     function setStatus(text, state) {
@@ -55,7 +57,9 @@
                 : activeOutputStore && activeOutputStore.mode !== 'opfs'
                     ? ' Temporary storage is in memory; this transfer cannot resume after reload.'
                     : '';
-            statusEl.innerText = `[${transferState}] ${text}${warning}`;
+            statusEl.setAttribute('data-transfer-state', transferState);
+            const formatted = `[${transferState}] ${text}${warning}`;
+            if (statusEl.textContent !== formatted) statusEl.textContent = formatted;
         }
     }
 
@@ -67,6 +71,8 @@
             const canPause = transferState === STATES.TRANSFERRING || transferState === STATES.RECONNECTING;
             pauseBtn.style.display = canPause || transferState === STATES.PAUSED ? 'inline-flex' : 'none';
             pauseBtn.textContent = transferState === STATES.PAUSED ? 'Resume' : 'Pause';
+            pauseBtn.setAttribute('aria-label', transferState === STATES.PAUSED ? 'Resume LAN transfer' : 'Pause LAN transfer');
+            pauseBtn.setAttribute('aria-pressed', String(transferState === STATES.PAUSED));
             pauseBtn.disabled = false;
         }
         if (retryBtn) {
@@ -236,14 +242,14 @@
                 startDownload(lastJoinData);
             } else if (transferState === STATES.TRANSFERRING || transferState === STATES.RECONNECTING) {
                 pauseRequested = true;
-                setStatus('Pausing after in-flight chunks finish...', STATES.PAUSED);
+                setStatus('Pause requested; finishing in-flight chunks before pausing.', transferState);
             }
         });
     }
     const retryButton = document.getElementById('btn-lan-retry');
     if (retryButton) {
         retryButton.addEventListener('click', () => {
-            setState(STATES.QUEUED);
+            setStatus('Ready to retry from verified chunks.', STATES.QUEUED);
             updatePauseUi();
         });
     }
@@ -252,7 +258,12 @@
         const safeTotal = total || 1;
         const percent = Math.round((current / safeTotal) * 100);
         const fill = document.getElementById('progress-fill');
+        const container = document.getElementById('progress-container');
         if (fill) fill.style.width = percent + '%';
+        if (container) {
+            container.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, percent))));
+            container.setAttribute('aria-valuetext', `${Math.max(0, Math.min(100, percent))} percent complete`);
+        }
         const elapsedSec = Math.max(0.1, (Date.now() - (activeDownloadStartedAt || Date.now())) / 1000);
         const remaining = Math.max(0, (total - current) * (currentManifest ? currentManifest.chunkSize : 65536));
         const speedBps = (current * (currentManifest ? currentManifest.chunkSize : 65536)) / elapsedSec;
@@ -371,6 +382,12 @@
         const progressContainer = document.getElementById('progress-container');
         if (setupEl) setupEl.style.display = 'none';
         if (progressContainer) progressContainer.style.display = 'block';
+        const progressFill = document.getElementById('progress-fill');
+        if (progressFill) progressFill.style.width = '0%';
+        if (progressContainer) {
+            progressContainer.setAttribute('aria-valuenow', '0');
+            progressContainer.setAttribute('aria-valuetext', '0 percent complete');
+        }
 
         pauseRequested = false;
         chunkRetryCount = 0;
@@ -492,6 +509,7 @@
             setState(STATES.TRANSFERRING);
             setStatus(`Receiving ${fileName} (${totalChunks} chunks via ${storageLabel}${resumedFrom ? `, resuming ${resumedFrom} verified chunks` : ''})...`);
             updatePauseUi();
+            updateProgress(resumedFrom, totalChunks, `Receiving ${fileName}; ${resumedFrom} of ${totalChunks} chunks already verified.`);
 
             const runWorkerLane = async () => {
                 while (nextIndex < totalChunks) {
