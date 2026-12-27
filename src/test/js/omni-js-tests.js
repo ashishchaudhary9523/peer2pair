@@ -119,6 +119,39 @@ var relayed = { dc: { readyState: 'open' }, pathType: 'Relayed', rttMs: 300, fai
 assert(T.computePeerHealthScore(direct) > T.computePeerHealthScore(relayed), 'direct healthier than relayed');
 assertEq(T.recommendConcurrency([relayed], 16), 4, 'reduces concurrency on failures');
 assertEq(T.recommendConcurrency([direct], 16), 16, 'full concurrency on healthy direct');
+var fastPeer = {
+    dc: { readyState: 'open' }, pathType: 'Direct', rttMs: 50,
+    bytesPerSec: 16 * 1024 * 1024, requestCount: 100, failedRequestCount: 0, timeoutCount: 0
+};
+var slowPeer = {
+    dc: { readyState: 'open' }, pathType: 'Direct', rttMs: 300,
+    bytesPerSec: 1024, requestCount: 100, failedRequestCount: 20, timeoutCount: 10
+};
+assert(T.computePeerHealthScore(fastPeer) > T.computePeerHealthScore(slowPeer), 'throughput, latency, and errors affect peer score');
+assertEq(T.recommendConcurrency([fastPeer], 16), 16, 'high bandwidth permits full concurrency');
+assert(T.recommendConcurrency([slowPeer], 16) < T.recommendConcurrency([fastPeer], 16), 'bandwidth-aware concurrency adapts per peer');
+var oldRandom = Math.random;
+Math.random = function () { return 0; };
+assertEq(T.selectRarestChunk([
+    new Uint8Array([1, 1, 1, 1]),
+    new Uint8Array([1, 1, 0, 0]),
+    new Uint8Array([1, 0, 0, 0])
+], 0, new Uint8Array([1, 1, 1, 1])), 2, 'rarest-first chooses a least-shared chunk');
+assertEq(T.selectRarestChunk([
+    new Uint8Array([1, 1, 1]),
+    new Uint8Array([0, 0, 0])
+], 0, new Uint8Array([1, 1, 1])), 0, 'single seeder remains a valid fallback');
+Math.random = oldRandom;
+assertEq(T.shouldForwardChunks('receiver', false), false, 'receiver forwarding opt-out');
+assertEq(T.shouldForwardChunks('receiver', true), true, 'receiver forwarding opt-in');
+assertEq(T.shouldForwardChunks('sender', false), true, 'sender still serves original chunks');
+var checkedChunk = new Uint8Array([7, 13, 29, 41]);
+var checkedHasher = new Sha256Stream();
+checkedHasher.update(checkedChunk);
+var checkedHash = checkedHasher.hex();
+assertEq(T.matchesChunkHash(checkedChunk, checkedHash), true, 'manifest chunk hash accepts intact chunk');
+checkedChunk[0] ^= 0xff;
+assertEq(T.matchesChunkHash(checkedChunk, checkedHash), false, 'manifest chunk hash rejects poisoned chunk');
 var decision = T.evaluateRouteDecision({
     openPeers: [direct, relayed], turnConfigured: true, stunConfigured: true,
     forwardingEnabled: true, chunksFromPeers: 7, concurrency: 8

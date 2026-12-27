@@ -113,6 +113,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const wanCodeInput = document.getElementById('wan-code-input');
     const wanKeyInput = document.getElementById('wan-key-input');
     const wanKeyGroup = document.getElementById('wan-key-group');
+    const wanForwardingToggle = document.getElementById('wan-forwarding-toggle');
+    if (wanForwardingToggle) {
+        wanForwardingToggle.addEventListener('change', () => {
+            window.WanSwarm.setForwardingEnabled(wanForwardingToggle.checked);
+        });
+    }
 
     function triggerReceiverConnect() {
         const code = wanCodeInput ? wanCodeInput.value.trim() : '';

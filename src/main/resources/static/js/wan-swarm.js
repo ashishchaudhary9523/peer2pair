@@ -76,6 +76,31 @@
     let journalSaveAt = 0;
     let journalSaveFailed = false;
     let encHaveBits = null;
+    let forwardingEnabled = true;
+
+    function getAdvertisedHaveBits() {
+        if (!haveBits || !global.TransferIntel
+                || global.TransferIntel.shouldForwardChunks(currentRole, forwardingEnabled)) {
+            return haveBits;
+        }
+        return new Uint8Array(haveBits.length);
+    }
+
+    function setForwardingEnabled(enabled) {
+        forwardingEnabled = enabled === true;
+        if (currentRole === 'receiver' && !forwardingEnabled) {
+            for (const peer of peers.values()) {
+                const queuedChunks = peer.sendQueue.filter((item) => item.kind === 'chunk').length;
+                peer.sendQueue = peer.sendQueue.filter((item) => item.kind !== 'chunk');
+                chunksForwardedCount = Math.max(0, chunksForwardedCount - queuedChunks);
+                if (peer.pendingRequests) peer.pendingRequests.clear();
+            }
+        }
+        if (currentRole === 'receiver' && activeManifest && haveBits) {
+            broadcastJson({ type: 'bitfield', bitfield: encodeBitfield(getAdvertisedHaveBits()) });
+        }
+        renderDiagnosticsPanel();
+    }
 
     function setTransferState(state) {
         transferState = state;
@@ -163,14 +188,15 @@
     function getDiagnosticsReport() {
         if (!global.Connectivity) return null;
         const openPeers = Array.from(peers.values());
+        const connectedPeers = openPeers.filter((p) => p.dc && p.dc.readyState === 'open');
         const iceSample = openPeers.find((p) => p.iceDiag) ? openPeers.find((p) => p.iceDiag).iceDiag.snapshot() : null;
         const route = global.TransferIntel ? global.TransferIntel.evaluateRouteDecision({
-            openPeers: openPeers.filter((p) => p.dc && p.dc.readyState === 'open'),
+            openPeers: connectedPeers,
             turnConfigured: !!(serverDiagnostics && serverDiagnostics.turnConfigured),
             stunConfigured: !!(serverDiagnostics && serverDiagnostics.stunConfigured),
-            forwardingEnabled: true,
+            forwardingEnabled,
             chunksFromPeers,
-            concurrency: MAX_IN_FLIGHT_PER_PEER,
+            concurrency: global.TransferIntel.recommendConcurrency(connectedPeers, MAX_IN_FLIGHT_PER_PEER),
             storageCheck: null
         }) : null;
         return global.Connectivity.compileReport({
@@ -200,13 +226,13 @@
             `Measured speed: ${report.measuredQuality && report.measuredQuality.bytesPerSec ? global.WanSwarm.formatBytes(report.measuredQuality.bytesPerSec) + '/s' : '—'}`,
             ...(report.routeDecision ? report.routeDecision.reasons : []),
             '',
-            'Peers (measured control-ping RTT / ping loss / path):'
+            'Peers (measured RTT / throughput / errors / timeouts):'
         ];
         if (report.peers.length === 0) {
             lines.push('  No peers connected.');
         } else {
             for (const p of report.peers) {
-                lines.push(`  ${p.id} • ${p.role} • ${p.pathType} • RTT ${global.Connectivity.formatLatency(p.rttMs)} • ping loss ${global.Connectivity.formatLoss(p.pingLossPct)} • fails ${p.failureCount}`);
+                lines.push(`  ${p.id} • ${p.role} • ${p.pathType} • RTT ${global.Connectivity.formatLatency(p.rttMs)} • ${formatBytes(p.bytesPerSec || 0)}/s • ping loss ${global.Connectivity.formatLoss(p.pingLossPct)} • errors ${p.failedRequestCount || 0} • timeouts ${p.timeoutCount || 0}`);
             }
         }
         if (report.iceGathering) {
@@ -1055,6 +1081,10 @@
             rttMs: null,
             pingLossPct: null,
             failureCount: 0,
+            requestCount: 0,
+            failedRequestCount: 0,
+            timeoutCount: 0,
+            bytesPerSec: 0,
             quality: global.Connectivity ? global.Connectivity.createQualityTracker() : null,
             iceDiag,
             pingTimer: null,
@@ -1218,7 +1248,7 @@
                 sendJson(peer, { type: 'manifest', manifest: activeManifest });
             }
             if (haveBits) {
-                sendJson(peer, { type: 'bitfield', bitfield: encodeBitfield(haveBits) });
+                sendJson(peer, { type: 'bitfield', bitfield: encodeBitfield(getAdvertisedHaveBits()) });
             }
             if (!peer.pingTimer) {
                 const sendPing = () => {
@@ -1417,7 +1447,7 @@
                 && activeManifest.fileSha256 === manifest.fileSha256
                 && activeManifest.totalSize === manifest.totalSize
                 && activeManifest.totalChunks === manifest.totalChunks) {
-            broadcastJson({ type: 'bitfield', bitfield: encodeBitfield(haveBits) });
+            broadcastJson({ type: 'bitfield', bitfield: encodeBitfield(getAdvertisedHaveBits()) });
             scheduleRequests();
             return;
         }
@@ -1505,7 +1535,7 @@
             setReceiverStatus(`[${transferState}] Downloading ${manifest.fileName} (${formatBytes(manifest.totalSize)}) via ${storageLabel}${uniqueHaveCount ? `, resuming ${uniqueHaveCount} verified chunks` : ''}...`);
 
             // Advertise verified chunks (empty if fresh) so peers know what we have
-            broadcastJson({ type: 'bitfield', bitfield: encodeBitfield(haveBits) });
+            broadcastJson({ type: 'bitfield', bitfield: encodeBitfield(getAdvertisedHaveBits()) });
 
             if (uniqueHaveCount >= manifest.totalChunks) {
                 await finalizeReceiverDownload();
@@ -1583,6 +1613,11 @@
 
             // Receiver seeding a verified encrypted chunk from OPFS / bounded cache
             if (haveBits && haveBits[index] && activeEncCache) {
+                if (!global.TransferIntel.shouldForwardChunks(currentRole, forwardingEnabled)) {
+                    peer.pendingRequests.delete(index);
+                    sendJson(peer, { type: 'not-found', index });
+                    return;
+                }
                 const encrypted = await activeEncCache.get(index);
                 if (encrypted) {
                     if (peer.closed || !peer.dc || peer.dc.readyState !== 'open') {
@@ -1652,7 +1687,13 @@
         const rawEncryptedCopy = encrypted.slice(0);
 
         try {
+            if (typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedHash)) {
+                throw new Error(`Manifest is missing a valid SHA-256 for chunk ${index}.`);
+            }
             const result = await workerDecryptChunk(encrypted, index, expectedHash);
+            if (!global.TransferIntel.matchesChunkHash(result.decrypted, expectedHash)) {
+                throw new Error(`Chunk ${index} failed its manifest SHA-256 check.`);
+            }
             if (cancelled || transferFailed || !haveBits) return;
             if (haveBits[index]) {
                 if (inFlight.get(index) === slot) inFlight.delete(index);
@@ -1694,9 +1735,14 @@
             } else {
                 chunksFromPeers++;
             }
+            if (peer.quality) {
+                peer.bytesPerSec = peer.quality.observeBytes(plainByteLength);
+            }
 
             // Advertise verified chunk immediately so other swarm peers can pull it from us
-            broadcastJson({ type: 'have', index });
+            if (global.TransferIntel.shouldForwardChunks(currentRole, forwardingEnabled)) {
+                broadcastJson({ type: 'have', index });
+            }
 
             await persistSwarmJournal(false);
             updateReceiverUiStats();
@@ -1714,6 +1760,7 @@
             const attempt = (chunkFailures.get(index) || 0) + 1;
             chunkFailures.set(index, attempt);
             peer.failureCount = (peer.failureCount || 0) + 1;
+            peer.failedRequestCount = (peer.failedRequestCount || 0) + 1;
             logDiag('warn', 'chunk', `Chunk ${index} failed (attempt ${attempt}/${MAX_CHUNK_FAILURES})`, {
                 peerId: shortPeerId(peer.peerId), attempt, reason
             });
@@ -1751,11 +1798,14 @@
             (p) => !p.closed && p.dc && p.dc.readyState === 'open' && p.remoteBitfield
         );
         if (openPeers.length === 0) return;
+        openPeers.sort((a, b) => global.TransferIntel.computePeerHealthScore(b)
+            - global.TransferIntel.computePeerHealthScore(a));
 
         const now = Date.now();
         for (const peer of openPeers) {
+            const peerWindow = global.TransferIntel.recommendConcurrency([peer], MAX_IN_FLIGHT_PER_PEER);
             let requestedForPeer = getPeerRequestedCount(peer.peerId);
-            while (requestedForPeer < MAX_IN_FLIGHT_PER_PEER) {
+            while (requestedForPeer < peerWindow) {
                 const chosen = pickRarestChunkForPeer(peer, openPeers, totalChunks);
                 if (chosen === -1) break;
                 inFlight.set(chosen, {
@@ -1765,37 +1815,28 @@
                     state: 'requested'
                 });
                 requestedForPeer++;
+                peer.requestCount = (peer.requestCount || 0) + 1;
                 sendJson(peer, { type: 'request', index: chosen });
             }
         }
     }
 
     function pickRarestChunkForPeer(peer, openPeers, totalChunks) {
-        let minRarity = Infinity;
-        let candidates = [];
-        const blacklist = (idx) => badChunkPeers.get(idx);
-
+        const eligibleBits = new Uint8Array(totalChunks);
         for (let i = 0; i < totalChunks; i++) {
             if (haveBits[i] === 1 || inFlight.has(i)) continue;
             if ((chunkRetryAfter.get(i) || 0) > Date.now()) continue;
             if (!peer.remoteBitfield || !peer.remoteBitfield[i]) continue;
-            const bad = blacklist(i);
-            if (bad && bad.has(peer.peerId) && openPeers.length > bad.size) continue;
-
-            let rarity = 0;
-            for (const other of openPeers) {
-                if (other.remoteBitfield && other.remoteBitfield[i]) rarity++;
+            const badPeers = badChunkPeers.get(i);
+            if (badPeers && badPeers.has(peer.peerId)) {
+                const hasAlternative = openPeers.some((other) => other.peerId !== peer.peerId
+                    && other.remoteBitfield && other.remoteBitfield[i] && !badPeers.has(other.peerId));
+                if (hasAlternative) continue;
             }
-            if (rarity < minRarity) {
-                minRarity = rarity;
-                candidates = [i];
-            } else if (rarity === minRarity && candidates.length < 32) {
-                candidates.push(i);
-            }
+            eligibleBits[i] = 1;
         }
-
-        if (candidates.length === 0) return -1;
-        return candidates[Math.floor(Math.random() * candidates.length)];
+        const peerBitfields = openPeers.map((openPeer) => openPeer.remoteBitfield);
+        return global.TransferIntel.selectRarestChunk(peerBitfields, openPeers.indexOf(peer), eligibleBits);
     }
 
     async function finalizeReceiverDownload() {
@@ -1972,6 +2013,7 @@
                 if (elapsed > HARD_REQUEST_TIMEOUT_MS || (elapsed > REQUEST_TIMEOUT_MS && peerIdleMs > REQUEST_TIMEOUT_MS)) {
                     console.warn(`[OmniDrop] Chunk ${idx} request timed out (elapsed=${elapsed}ms, peerIdle=${peerIdleMs}ms, peer=${shortPeerId(slot.peerId)}) — re-requesting`);
                     inFlight.delete(idx);
+                    if (p) p.timeoutCount = (p.timeoutCount || 0) + 1;
                     const attempt = (chunkFailures.get(idx) || 0) + 1;
                     chunkFailures.set(idx, attempt);
                     if (attempt >= MAX_CHUNK_FAILURES) {
@@ -2056,6 +2098,7 @@
         checkHashForReceiverCode,
         startSenderFlow,
         startReceiverFlow,
+        setForwardingEnabled,
         stopSession,
         getActiveSecret,
         getActiveCode,

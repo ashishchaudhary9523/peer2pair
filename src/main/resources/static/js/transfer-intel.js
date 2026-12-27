@@ -76,20 +76,68 @@
         if (typeof peer.packetLossPct === 'number') {
             score -= Math.min(40, Math.round(peer.packetLossPct * 4));
         }
-        if (peer.failureCount > 0) {
+        if (typeof peer.bytesPerSec === 'number' && peer.bytesPerSec > 0) {
+            score += Math.min(15, Math.round(Math.log2(1 + peer.bytesPerSec / 65536) * 4));
+        }
+        if (peer.requestCount > 0) {
+            score -= Math.min(35, Math.round((peer.failedRequestCount || 0) / peer.requestCount * 45));
+            score -= Math.min(30, Math.round((peer.timeoutCount || 0) / peer.requestCount * 35));
+        } else if (peer.failureCount > 0) {
             score -= Math.min(40, peer.failureCount * 15);
         }
         return Math.max(5, Math.min(100, score));
     }
 
     function recommendConcurrency(openPeers, currentWindow) {
-        if (!Array.isArray(openPeers) || openPeers.length === 0) return currentWindow || 16;
+        const cap = Math.max(1, Math.min(16, currentWindow || 16));
+        if (!Array.isArray(openPeers) || openPeers.length === 0) return cap;
         const avgHealth = openPeers.reduce((sum, p) => sum + computePeerHealthScore(p), 0) / openPeers.length;
-        const anyFailures = openPeers.some((p) => (p.failureCount || 0) > 0);
-        if (anyFailures || avgHealth < 55) return 4;
-        if (avgHealth < 75) return 8;
-        const allDirect = openPeers.every((p) => p.pathType === 'Direct');
-        return allDirect ? 16 : 12;
+        let healthWindow = avgHealth < 55 ? 4 : avgHealth < 75 ? 8
+            : openPeers.every((p) => p.pathType === 'Direct') ? 16 : 12;
+        const measuredPeers = openPeers.filter((p) => typeof p.bytesPerSec === 'number' && p.bytesPerSec > 0);
+        if (measuredPeers.length > 0) {
+            const avgBytesPerSec = measuredPeers.reduce((sum, p) => sum + p.bytesPerSec, 0) / measuredPeers.length;
+            const avgRttMs = measuredPeers.reduce((sum, p) => sum + (p.rttMs || 100), 0) / measuredPeers.length;
+            const bandwidthWindow = Math.max(1, Math.ceil((avgBytesPerSec * Math.max(50, avgRttMs) / 1000 / 65536) * 2));
+            healthWindow = Math.min(healthWindow, bandwidthWindow);
+        }
+        return Math.max(1, Math.min(cap, healthWindow));
+    }
+
+    function selectRarestChunk(peerBitfields, peerIndex, eligibleBits) {
+        if (!Array.isArray(peerBitfields) || !peerBitfields[peerIndex]) return -1;
+        const localBits = peerBitfields[peerIndex];
+        let minRarity = Infinity;
+        const candidates = [];
+        for (let index = 0; index < localBits.length; index++) {
+            if (!localBits[index] || (eligibleBits && !eligibleBits[index])) continue;
+            let rarity = 0;
+            for (const bits of peerBitfields) {
+                if (bits && bits[index]) rarity++;
+            }
+            if (rarity < minRarity) {
+                minRarity = rarity;
+                candidates.length = 0;
+                candidates.push(index);
+            } else if (rarity === minRarity && candidates.length < 32) {
+                candidates.push(index);
+            }
+        }
+        return candidates.length ? candidates[Math.floor(Math.random() * candidates.length)] : -1;
+    }
+
+    function shouldForwardChunks(role, forwardingEnabled) {
+        return role === 'sender' || (role === 'receiver' && forwardingEnabled === true);
+    }
+
+    function matchesChunkHash(data, expectedHash) {
+        if (!global.Sha256Stream || typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedHash)) {
+            return false;
+        }
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const hasher = new global.Sha256Stream();
+        hasher.update(bytes);
+        return hasher.hex() === expectedHash.toLowerCase();
     }
 
     function evaluateRouteDecision(ctx) {
@@ -205,6 +253,9 @@
         checkStorageQuota,
         computePeerHealthScore,
         recommendConcurrency,
+        selectRarestChunk,
+        shouldForwardChunks,
+        matchesChunkHash,
         evaluateRouteDecision,
         generateTransferProof,
         downloadTransferProof

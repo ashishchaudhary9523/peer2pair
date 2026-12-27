@@ -114,6 +114,10 @@
                         <button class="btn btn-secondary" id="btn-wan-pause" style="display:none;">Pause</button>
                         <button class="btn btn-secondary" id="btn-wan-retry" style="display:none;">Retry</button>
                     </div>
+                    <label style="display:flex;align-items:center;gap:8px;margin:10px 0;color:#ccc;font-size:13px;">
+                        <input type="checkbox" id="wan-forwarding-toggle" checked>
+                        Allow this device to forward verified chunks to other peers
+                    </label>
                     <div class="progress-bar" id="wan-progress-container">
                         <div class="progress-fill" id="wan-progress-fill"></div>
                     </div>
@@ -179,12 +183,12 @@
 
     <script src="js/sha256-stream.js?v=20261227e"></script>
     <script src="js/connectivity.js?v=20261227e"></script>
-    <script src="js/transfer-intel.js?v=20261227e"></script>
+    <script src="js/transfer-intel.js?v=20261227f"></script>
     <script src="js/transfer-journal.js?v=20261227e"></script>
     <script src="js/file-store.js?v=20261227e"></script>
     <script src="js/qr-mini.js?v=20261227e"></script>
-    <script src="js/wan-swarm.js?v=20261227e"></script>
+    <script src="js/wan-swarm.js?v=20261227f"></script>
     <script src="js/lan-downloader.js?v=20261227e"></script>
-    <script src="js/app.js?v=20261227e"></script>
+    <script src="js/app.js?v=20261227f"></script>
 </body>
 </html>
