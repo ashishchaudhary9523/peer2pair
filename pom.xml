@@ -9,7 +9,7 @@
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>com.implement-omnidrop</groupId>
-    <artifactId>codeBase</artifactId>
+    <artifactId>peer2pair</artifactId>
     <version>0.0.1-SNAPSHOT</version>
     <name>codeBase</name>
     <description>codeBase</description>
