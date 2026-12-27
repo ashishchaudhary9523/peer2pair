@@ -1,17 +1,33 @@
 /**
- * lan-downloader.js - LAN Mode Receiver with OPFS low-memory streaming & Blob fallback
+ * lan-downloader.js - LAN Mode Receiver with OPFS low-memory streaming,
+ * persistent chunk journal, and explicit resumable transfer states.
  */
 (function (global) {
     'use strict';
 
     const CONCURRENCY = 3;
-    const MAX_RETRIES = 2;
+    const MAX_RETRIES = 3;
+    const STATES = (global.TransferIntel && global.TransferIntel.STATES) || {
+        QUEUED: 'QUEUED', CONNECTING: 'CONNECTING', TRANSFERRING: 'TRANSFERRING',
+        PAUSED: 'PAUSED', RECONNECTING: 'RECONNECTING', VERIFYING: 'VERIFYING',
+        COMPLETED: 'COMPLETED', FAILED: 'FAILED', CANCELLED: 'CANCELLED'
+    };
 
     let seatToken = null;
     let sessionSecret = readSecretFromHash();
     let joinedSessionId = null;
     let dropboxModeRefresh = null;
     let activeOutputStore = null;
+
+    let transferState = STATES.QUEUED;
+    let pauseRequested = false;
+    let activeTransferId = null;
+    let lastJoinData = null;
+    let haveBits = null;
+    let uniqueHaveCount = 0;
+    let requestedOnThisSeat = new Set();
+    let currentManifest = null;
+    let journalSaveAt = 0;
 
     function readSecretFromHash() {
         const raw = (window.location.hash || '').replace(/^#/, '').trim();
@@ -22,9 +38,64 @@
         return raw;
     }
 
-    function setStatus(text) {
+    function setState(state) {
+        transferState = state;
+        const container = document.getElementById('progress-container');
+        if (container) container.setAttribute('data-transfer-state', state);
+    }
+
+    function setStatus(text, state) {
+        if (state) setState(state);
         const statusEl = document.getElementById('lan-status');
-        if (statusEl) statusEl.innerText = text;
+        if (statusEl) statusEl.innerText = `[${transferState}] ${text}`;
+    }
+
+    function updatePauseUi() {
+        const pauseBtn = document.getElementById('btn-lan-pause');
+        const retryBtn = document.getElementById('btn-lan-retry');
+        const setupEl = document.getElementById('lan-setup-form');
+        if (pauseBtn) {
+            const canPause = transferState === STATES.TRANSFERRING || transferState === STATES.RECONNECTING;
+            pauseBtn.style.display = canPause || transferState === STATES.PAUSED ? 'inline-flex' : 'none';
+            pauseBtn.textContent = transferState === STATES.PAUSED ? 'Resume' : 'Pause';
+            pauseBtn.disabled = false;
+        }
+        if (retryBtn) {
+            retryBtn.style.display = transferState === STATES.FAILED ? 'inline-flex' : 'none';
+        }
+        if (setupEl) {
+            setupEl.style.display = (transferState === STATES.FAILED || transferState === STATES.QUEUED) ? 'block' : 'none';
+        }
+    }
+
+    async function persistJournal(record) {
+        if (!global.TransferJournal || !activeTransferId || !currentManifest) return;
+        try {
+            await global.TransferJournal.saveTransfer({
+                ...record,
+                transferId: activeTransferId,
+                mode: 'lan',
+                sessionId: joinedSessionId,
+                fileName: currentManifest.fileName,
+                totalSize: currentManifest.totalSize,
+                chunkSize: currentManifest.chunkSize,
+                totalChunks: currentManifest.totalChunks,
+                fileSha256: currentManifest.fileSha256,
+                state: transferState,
+                completedBitmap: global.TransferJournal.encodeBitmap(haveBits || new Uint8Array(0)),
+                completedChunks: uniqueHaveCount,
+                opfsName: activeOutputStore && activeOutputStore.opfsName ? activeOutputStore.opfsName : null
+            });
+        } catch (_) {
+            // Journal is best-effort; transfer integrity is enforced by SHA-256.
+        }
+    }
+
+    async function scheduledJournalSave(force) {
+        const now = Date.now();
+        if (!force && now - journalSaveAt < 1200) return;
+        journalSaveAt = now;
+        await persistJournal({});
     }
 
     function updateDropboxForm(enabled) {
@@ -62,20 +133,59 @@
         }
 
         button.disabled = true;
-        status.innerText = 'Sending to the host Dropbox...';
+        const e2eeCheckbox = document.getElementById('lan-dropbox-e2ee');
+        const useE2ee = !!(e2eeCheckbox && e2eeCheckbox.checked);
+        status.innerText = useE2ee ? 'Encrypting and sending to the host Dropbox...' : 'Sending to the host Dropbox...';
         try {
+            let body = file;
+            let uploadName = file.name;
+            const headers = {
+                'Authorization': `Bearer ${seatToken}`,
+                'Content-Type': 'application/octet-stream'
+            };
+            if (useE2ee) {
+                if (!sessionSecret) {
+                    status.innerText = 'E2EE unavailable: missing room secret in URL.';
+                    return;
+                }
+                if (file.size > 1024 * 1024 - 28) {
+                    status.innerText = 'E2EE upload exceeds the 1 MiB Dropbox limit.';
+                    return;
+                }
+                const iv = new Uint8Array(12);
+                crypto.getRandomValues(iv);
+                const rawSecret = Uint8Array.from(atob(sessionSecret.replace(/-/g, '+').replace(/_/g, '/')
+                    + '='.repeat((4 - (sessionSecret.length % 4)) % 4)), (c) => c.charCodeAt(0));
+                const hkdfKey = await crypto.subtle.importKey('raw', rawSecret, 'HKDF', false, ['deriveKey']);
+                const aesKey = await crypto.subtle.deriveKey(
+                    { name: 'HKDF', salt: new TextEncoder().encode('omnidrop-v1-dropbox-salt'),
+                      info: new TextEncoder().encode('omnidrop-v1-dropbox-e2ee'), hash: 'SHA-256' },
+                    hkdfKey,
+                    { name: 'AES-GCM', length: 256 },
+                    false,
+                    ['encrypt']
+                );
+                const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
+                    { name: 'AES-GCM', iv, tagLength: 128 }, aesKey, await file.arrayBuffer()
+                ));
+                const payload = new Uint8Array(12 + ciphertext.length);
+                payload.set(iv, 0);
+                payload.set(ciphertext, 12);
+                body = payload;
+                uploadName = file.name + '.omnidrop.enc';
+                headers['X-Dropbox-E2EE'] = '1';
+            }
+            headers['X-File-Name'] = encodeURIComponent(uploadName);
             const response = await fetch('/api/dropbox', {
                 method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${seatToken}`,
-                    'Content-Type': 'application/octet-stream',
-                    'X-File-Name': encodeURIComponent(file.name)
-                },
-                body: file
+                headers,
+                body
             });
             if (response.ok) {
                 const result = await response.json();
-                status.innerText = `Sent ${result.fileName} to the host.`;
+                status.innerText = useE2ee
+                    ? `Sent encrypted ${result.fileName} (host sees only ciphertext).`
+                    : `Sent ${result.fileName} (plaintext in host RAM).`;
                 fileInput.value = '';
             } else if (response.status === 403) {
                 status.innerText = 'Dropbox is OFF or this room session has changed.';
@@ -97,17 +207,47 @@
     const dropboxSubmitButton = document.getElementById('btn-lan-dropbox-submit');
     if (dropboxSubmitButton) dropboxSubmitButton.addEventListener('click', submitDropboxFile);
 
+    const pauseButton = document.getElementById('btn-lan-pause');
+    if (pauseButton) {
+        pauseButton.addEventListener('click', () => {
+            if (transferState === STATES.PAUSED) {
+                pauseRequested = false;
+                setState(STATES.TRANSFERRING);
+                setStatus('Resuming from completed chunks...');
+                lastJoinData = lastJoinData || {};
+                startDownload(lastJoinData);
+            } else if (transferState === STATES.TRANSFERRING || transferState === STATES.RECONNECTING) {
+                pauseRequested = true;
+                setStatus('Pausing after in-flight chunks finish...', STATES.PAUSED);
+            }
+        });
+    }
+    const retryButton = document.getElementById('btn-lan-retry');
+    if (retryButton) {
+        retryButton.addEventListener('click', () => {
+            setState(STATES.QUEUED);
+            updatePauseUi();
+        });
+    }
+
     function updateProgress(current, total, label) {
         const safeTotal = total || 1;
         const percent = Math.round((current / safeTotal) * 100);
         const fill = document.getElementById('progress-fill');
         if (fill) fill.style.width = percent + '%';
-        setStatus(label || `Receiving & decrypting chunk ${current} of ${total} (${percent}%)...`);
+        const elapsedSec = Math.max(0.1, (Date.now() - (activeDownloadStartedAt || Date.now())) / 1000);
+        const remaining = Math.max(0, (total - current) * (currentManifest ? currentManifest.chunkSize : 65536));
+        const speedBps = (current * (currentManifest ? currentManifest.chunkSize : 65536)) / elapsedSec;
+        const eta = global.TransferIntel ? global.TransferIntel.formatEta(remaining, speedBps) : '—';
+        setStatus(label || `Receiving & decrypting chunk ${current} of ${total} (${percent}%, ETA ${eta})...`);
     }
+
+    let activeDownloadStartedAt = 0;
 
     async function fetchChunkWithRetry(index) {
         let lastErr;
         for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            if (pauseRequested) throw new Error('PAUSED');
             try {
                 const res = await fetch(`/api/chunk/${index}`, {
                     headers: { 'Authorization': `Bearer ${seatToken}` }
@@ -119,7 +259,12 @@
             } catch (err) {
                 lastErr = err;
                 if (attempt < MAX_RETRIES) {
-                    await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+                    const delay = global.TransferIntel
+                        ? global.TransferIntel.computeBackoffMs(attempt, 250, 2000)
+                        : 250 * (attempt + 1);
+                    setState(STATES.RECONNECTING);
+                    await new Promise((r) => setTimeout(r, delay));
+                    if (!pauseRequested) setState(STATES.TRANSFERRING);
                 }
             }
         }
@@ -130,11 +275,14 @@
         return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     }
 
-    async function clearActiveStore() {
+    async function clearActiveStore(deleteJournal) {
         if (activeOutputStore) {
             const store = activeOutputStore;
             activeOutputStore = null;
             await store.cleanup();
+        }
+        if (deleteJournal && activeTransferId && global.TransferJournal) {
+            await global.TransferJournal.deleteTransfer(activeTransferId);
         }
         if (window.FileStore) {
             window.FileStore.clearAllObjectUrls();
@@ -149,21 +297,24 @@
             sessionSecret = readSecretFromHash();
         }
         if (!sessionSecret) {
-            setStatus('Missing decryption key (#secret) in URL. Please re-scan the QR code.');
+            setStatus('Missing decryption key (#secret) in URL. Please re-scan the QR code.', STATES.FAILED);
+            updatePauseUi();
             return;
         }
         if (!window.crypto || !window.crypto.subtle) {
-            setStatus('Web Crypto unavailable. Open this link over HTTPS.');
+            setStatus('Web Crypto unavailable. Open this link over HTTPS.', STATES.FAILED);
+            updatePauseUi();
             return;
         }
 
         const pin = pinInput.value.trim();
         if (!pin) {
-            setStatus('Please enter a 4-digit PIN.');
+            setStatus('Please enter a 4-digit PIN.', STATES.QUEUED);
             return;
         }
 
-        setStatus('Verifying PIN and claiming seat...');
+        setStatus('Verifying PIN and claiming seat...', STATES.CONNECTING);
+        updatePauseUi();
 
         try {
             const res = await fetch('/api/join', {
@@ -176,21 +327,24 @@
                 const data = await res.json();
                 seatToken = data.seatToken;
                 joinedSessionId = data.sessionId;
+                requestedOnThisSeat = new Set();
                 updateDropboxForm(!!data.dropboxEnabled);
                 startDropboxModeRefresh();
+                lastJoinData = data;
                 await startDownload(data);
             } else if (res.status === 403) {
-                setStatus('Join failed: Invalid PIN, room locked, or IP banned.');
+                setStatus('Join failed: Invalid PIN, room locked, or IP banned.', STATES.FAILED);
             } else if (res.status === 404) {
-                setStatus('Join failed: No active broadcast session.');
+                setStatus('Join failed: No active broadcast session.', STATES.FAILED);
             } else if (res.status === 429) {
-                setStatus('Join failed: Room is full or rate-limited.');
+                setStatus('Join failed: Room is full or rate-limited.', STATES.FAILED);
             } else {
-                setStatus('Join failed with status ' + res.status);
+                setStatus('Join failed with status ' + res.status, STATES.FAILED);
             }
         } catch (e) {
-            setStatus('Join error: ' + (e.message || e));
+            setStatus('Join error: ' + (e.message || e), STATES.FAILED);
         }
+        updatePauseUi();
     }
 
     async function startDownload(joinData) {
@@ -199,7 +353,10 @@
         if (setupEl) setupEl.style.display = 'none';
         if (progressContainer) progressContainer.style.display = 'block';
 
-        await clearActiveStore();
+        pauseRequested = false;
+        setState(STATES.CONNECTING);
+        await clearActiveStore(false);
+        activeDownloadStartedAt = Date.now();
 
         let worker = null;
         try {
@@ -211,6 +368,7 @@
                 throw new Error(`Manifest request failed (HTTP ${manifestRes.status})`);
             }
             const manifest = await manifestRes.json();
+            currentManifest = manifest;
             const totalChunks = manifest.totalChunks;
             const chunkSize = manifest.chunkSize || joinData.chunkSize || 65536;
             const totalSize = typeof manifest.totalSize === 'number' ? manifest.totalSize : (joinData.totalSize || 0);
@@ -219,15 +377,40 @@
             const baseIVBytes = base64ToUint8Array(manifest.baseIV || joinData.baseIV);
             const chunkHashes = Array.isArray(manifest.chunkHashes) ? manifest.chunkHashes : [];
 
+            activeTransferId = global.TransferJournal
+                ? global.TransferJournal.makeTransferId('lan', joinedSessionId, fileName, totalSize, totalChunks)
+                : null;
+            const prior = activeTransferId && global.TransferJournal
+                ? await global.TransferJournal.getTransfer(activeTransferId)
+                : null;
+            const canResume = !!(prior && prior.fileSha256 === manifest.fileSha256
+                && prior.totalChunks === totalChunks && prior.chunkSize === chunkSize && prior.opfsName
+                && global.FileStore.isOpfsAvailable());
+
+            haveBits = canResume
+                ? global.TransferJournal.decodeBitmap(prior.completedBitmap, totalChunks)
+                : new Uint8Array(totalChunks);
+            uniqueHaveCount = canResume
+                ? global.TransferJournal.countBitmap(haveBits)
+                : 0;
+
             activeOutputStore = await window.FileStore.createOutputStore({
                 fileName,
                 mimeType,
                 chunkSize,
                 totalSize,
-                prefix: 'lan'
+                prefix: 'lan',
+                resumeName: canResume ? prior.opfsName : null,
+                preserveExisting: canResume
             });
-
             const storageLabel = activeOutputStore.mode === 'opfs' ? 'OPFS disk buffer' : 'in-memory Blob';
+            const resumedFrom = canResume && activeOutputStore.mode === 'opfs' ? uniqueHaveCount : 0;
+            if (resumedFrom < uniqueHaveCount) {
+                // OPFS disappeared; restart honestly from chunk 0.
+                haveBits = new Uint8Array(totalChunks);
+                uniqueHaveCount = 0;
+            }
+            await persistJournal({});
 
             worker = new Worker('/js/crypto-worker.js');
             const pending = new Map();
@@ -281,14 +464,18 @@
             await readyPromise;
 
             let nextIndex = 0;
-            let completedCount = 0;
-
-            setStatus(`Receiving ${fileName} (${totalChunks} chunks via ${storageLabel})...`);
+            setState(STATES.TRANSFERRING);
+            setStatus(`Receiving ${fileName} (${totalChunks} chunks via ${storageLabel}${resumedFrom ? `, resuming ${resumedFrom} verified chunks` : ''})...`);
+            updatePauseUi();
 
             const runWorkerLane = async () => {
                 while (nextIndex < totalChunks) {
+                    if (pauseRequested) return;
                     const idx = nextIndex++;
+                    if (haveBits[idx]) continue;
                     const encrypted = await fetchChunkWithRetry(idx);
+                    if (pauseRequested) return;
+                    requestedOnThisSeat.add(idx);
                     const decrypted = await new Promise((resolve, reject) => {
                         pending.set(idx, { resolve, reject });
                         worker.postMessage(
@@ -304,29 +491,53 @@
                         );
                     });
                     await activeOutputStore.writeChunk(idx, decrypted);
-                    completedCount++;
-                    updateProgress(completedCount, totalChunks);
+                    haveBits[idx] = 1;
+                    uniqueHaveCount++;
+                    updateProgress(uniqueHaveCount, totalChunks);
+                    await scheduledJournalSave(false);
                 }
             };
 
             const lanes = Array.from({ length: Math.min(CONCURRENCY, Math.max(totalChunks, 1)) }, runWorkerLane);
             await Promise.all(lanes);
 
+            if (pauseRequested) {
+                await persistJournal({});
+                setStatus(`Paused at ${uniqueHaveCount}/${totalChunks} verified chunks. Temporary copy kept for resume.`, STATES.PAUSED);
+                updatePauseUi();
+                return;
+            }
+
             worker.terminate();
             worker = null;
 
+            setState(STATES.VERIFYING);
             setStatus('Finalizing file & verifying checksum...');
             const finalFile = await activeOutputStore.finalize();
             const verifiedSha256 = await activeOutputStore.verifyFullSha256(finalFile, manifest.fileSha256);
 
-            const verifyRes = await fetch('/api/verify', {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${seatToken}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ completed: true, sha256: verifiedSha256 })
-            });
+            let hostVerifyMessage = 'Host dashboard confirmation skipped';
+            if (requestedOnThisSeat.size === totalChunks) {
+                const verifyRes = await fetch('/api/verify', {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${seatToken}`,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({ completed: true, sha256: verifiedSha256 })
+                });
+                hostVerifyMessage = verifyRes.ok
+                    ? 'Host verified'
+                    : `Host verification returned HTTP ${verifyRes.status}`;
+            } else {
+                hostVerifyMessage = 'Verified locally (resumed across seat tokens; host cannot attribute earlier chunks to this seat)';
+            }
+
+            setState(STATES.COMPLETED);
+            await persistJournal({ completedAt: Date.now() });
+            if (global.TransferJournal && activeOutputStore.opfsName) {
+                await global.TransferJournal.cleanupExpiredArtifacts(Date.now(), [activeOutputStore.opfsName]);
+            }
 
             const container =
                 document.getElementById('lan-save-slot') ||
@@ -341,25 +552,32 @@
                 mimeType,
                 autoClick: true,
                 onClear: async () => {
-                    await clearActiveStore();
-                    setStatus('Temporary copy cleared.');
+                    await clearActiveStore(true);
+                    setStatus('Temporary copy cleared.', STATES.CANCELLED);
+                    updatePauseUi();
                 }
             });
 
-            if (verifyRes.ok) {
-                setStatus(`Verified (${storageLabel}): ${fileName}. If download did not start, tap "Save" below.`);
-            } else {
-                setStatus(`File decrypted (${fileName}), but host verification returned HTTP ${verifyRes.status}. Tap "Save" below.`);
-            }
+            setStatus(`${hostVerifyMessage} (${storageLabel}): ${fileName}. If download did not start, tap "Save" below.`);
+            updatePauseUi();
         } catch (err) {
             if (worker) worker.terminate();
-            await clearActiveStore();
-            setStatus('Transfer failed: ' + ((err && (err.message || err.name)) || String(err)));
+            const reason = (err && (err.message || err.name)) || String(err);
+            if (reason === 'PAUSED') {
+                await persistJournal({});
+                setStatus(`Paused at ${uniqueHaveCount}/${totalChunks} verified chunks. Temporary copy kept for resume.`, STATES.PAUSED);
+            } else {
+                setState(STATES.FAILED);
+                await persistJournal({});
+                setStatus(`Transfer failed: ${reason}. Re-enter PIN and press Join Room to resume from completed chunks.`, STATES.FAILED);
+            }
+            updatePauseUi();
         }
     }
 
     global.LanDownloader = {
         joinRoom,
-        startDownload
+        startDownload,
+        getState: () => transferState
     };
 })(typeof window !== 'undefined' ? window : this);

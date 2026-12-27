@@ -173,8 +173,9 @@ public class HostDashboardController {
                         </div>
 
                         <div class="card" id="dropbox-inbox-card">
-                            <h2>Dropbox Inbox (RAM only)</h2>
+                            <h2>Dropbox Inbox (RAM only — NOT E2E encrypted)</h2>
                             <p id="dropbox-inbox-status" style="color:#aaa;">Dropbox Mode is OFF.</p>
+                            <p style="color:#ffb74d; font-size:12px; margin-top:4px;">Privacy notice: Dropbox uploads are sent over TLS and stored as plaintext bytes in this host's RAM until the session is wiped. Use only on a trusted LAN.</p>
                             <ul id="dropbox-inbox-list" style="padding-left:20px;"></ul>
                         </div>
 
@@ -186,12 +187,22 @@ public class HostDashboardController {
                                         <th>Client IP</th>
                                         <th>Transferred</th>
                                         <th>Status</th>
+                                        <th>Action</th>
                                     </tr>
                                 </thead>
                                 <tbody id="seats-table">
-                                    <tr><td colspan="3" style="color:#666; text-align:center;">No connected receivers yet</td></tr>
+                                    <tr><td colspan="4" style="color:#666; text-align:center;">No connected receivers yet</td></tr>
                                 </tbody>
                             </table>
+                        </div>
+
+                        <div class="card">
+                            <h2>4. LAN Diagnostics &amp; IP Fallback</h2>
+                            <p style="color:#aaa; font-size:13px;" id="diag-reason">Probing network interfaces...</p>
+                            <p style="color:#888; font-size:12px;" id="diag-candidates"></p>
+                            <div class="btn-group" id="diag-ip-buttons"></div>
+                            <ul id="diag-notes" style="color:#aaa; font-size:12px; padding-left:20px;"></ul>
+                            <p style="color:#888; font-size:12px;">Works fully offline — no internet, STUN, TURN, or DNS required. Seat tokens expire after 5 minutes.</p>
                         </div>
                     </div>
                     <div class="toast" id="toast">Copied to clipboard!</div>
@@ -214,6 +225,8 @@ public class HostDashboardController {
                 let pinRotationSec = 15;
                 let isLocked = false;
                 let dropboxEnabled = false;
+                let selectedIp = null;
+                let activePort = 8443;
 
                 const dropzone = document.getElementById('dropzone');
                 const fileInput = document.getElementById('file-input');
@@ -246,7 +259,7 @@ public class HostDashboardController {
                     btnDropbox.classList.toggle('btn-active', dropboxEnabled);
                     btnDropbox.setAttribute('aria-pressed', String(dropboxEnabled));
                     dropboxInboxStatus.innerText = dropboxEnabled
-                        ? 'Dropbox is ON. Receiver submissions are stored in memory for this session.'
+                        ? 'Dropbox ON — plaintext submissions are held in host RAM (not E2EE) until session wipe; E2EE-marked entries are opaque ciphertext.'
                         : 'Dropbox Mode is OFF.';
                     if (!dropboxEnabled) dropboxInboxList.innerHTML = '';
                 }
@@ -268,7 +281,7 @@ public class HostDashboardController {
                         link.style.color = '#bb86fc';
                         item.appendChild(link);
                         const detail = document.createElement('span');
-                        detail.textContent = ` — from ${entry.uploader}`;
+                        detail.textContent = ` — from ${entry.uploader}${entry.e2ee ? ' [E2EE ciphertext]' : ' [plaintext in host RAM]'}`;
                         item.appendChild(detail);
                         dropboxInboxList.appendChild(item);
                     });
@@ -343,7 +356,9 @@ public class HostDashboardController {
                             }, 1500);
 
                             currentSecret = data.secret;
-                            activeJoinUrl = data.joinUrl;
+                            activeJoinUrl = selectedIp
+                                ? `https://${selectedIp}:${activePort}/#${currentSecret}`
+                                : data.joinUrl;
                             activeLocalTestUrl = data.localTestUrl;
                             pinEl.innerText = data.pin;
 
@@ -423,7 +438,7 @@ public class HostDashboardController {
                         currentSecret = null;
                         activeJoinUrl = null;
                         activeLocalTestUrl = null;
-                        seatsTable.innerHTML = '<tr><td colspan="3" style="color:#666; text-align:center;">No connected receivers yet</td></tr>';
+                        seatsTable.innerHTML = '<tr><td colspan="4" style="color:#666; text-align:center;">No connected receivers yet</td></tr>';
                         showToast('Session wiped.');
                     }
                 });
@@ -444,8 +459,12 @@ public class HostDashboardController {
                         pinEl.innerText = data.pin;
                         lanIpBadge.innerText = `LAN IP: ${data.ip}:${data.port}`;
 
+                        activePort = data.port || activePort;
                         if (data.hasSession) {
-                            activeJoinUrl = data.joinUrl;
+                            currentSecret = data.secret || currentSecret;
+                            activeJoinUrl = selectedIp && currentSecret
+                                ? `https://${selectedIp}:${activePort}/#${currentSecret}`
+                                : data.joinUrl;
                             activeLocalTestUrl = data.localTestUrl;
                             if (qrImage.style.display === 'none') {
                                 qrPlaceholder.style.display = 'none';
@@ -483,15 +502,28 @@ public class HostDashboardController {
                                 badge.className = s.completed ? 'status-verified' : 'status-streaming';
                                 badge.textContent = s.completed ? '✅ Verified' : '⏳ Streaming';
                                 tdStatus.appendChild(badge);
+                                const tdAction = document.createElement('td');
+                                if (s.seatId) {
+                                    const revokeBtn = document.createElement('button');
+                                    revokeBtn.className = 'btn btn-danger';
+                                    revokeBtn.style.cssText = 'padding:4px 10px;font-size:12px;';
+                                    revokeBtn.textContent = 'Revoke';
+                                    revokeBtn.addEventListener('click', async () => {
+                                        await fetch(`/host/seats/${encodeURIComponent(s.seatId)}/revoke`, { method: 'POST' });
+                                        showToast('Receiver seat revoked.');
+                                    });
+                                    tdAction.appendChild(revokeBtn);
+                                }
                                 tr.appendChild(tdIp);
                                 tr.appendChild(tdBytes);
                                 tr.appendChild(tdStatus);
+                                tr.appendChild(tdAction);
                                 seatsTable.appendChild(tr);
                             });
                         } else {
                             const tr = document.createElement('tr');
                             const td = document.createElement('td');
-                            td.colSpan = 3;
+                            td.colSpan = 4;
                             td.style.cssText = 'color:#666; text-align:center;';
                             td.textContent = 'No connected receivers yet';
                             tr.appendChild(td);
@@ -499,6 +531,44 @@ public class HostDashboardController {
                         }
                     } catch (err) {}
                 };
+
+                async function loadDiagnostics() {
+                    try {
+                        const res = await fetch('/host/diagnostics', { cache: 'no-store' });
+                        if (!res.ok) return;
+                        const diag = await res.json();
+                        activePort = diag.port || activePort;
+                        document.getElementById('diag-reason').textContent = diag.selectionReason || '';
+                        const candidates = Array.isArray(diag.candidateIps) ? diag.candidateIps : [];
+                        document.getElementById('diag-candidates').textContent =
+                            candidates.length > 1 ? `Detected ${candidates.length} candidate LAN IPs:` : 'Detected LAN IP:';
+                        const buttons = document.getElementById('diag-ip-buttons');
+                        buttons.replaceChildren();
+                        candidates.forEach((ip) => {
+                            const b = document.createElement('button');
+                            b.className = 'btn ' + (ip === (selectedIp || diag.activeIp) ? 'btn-active' : 'btn-secondary');
+                            b.textContent = ip === diag.activeIp ? `${ip} (auto)` : ip;
+                            b.addEventListener('click', () => {
+                                selectedIp = ip;
+                                if (currentSecret) {
+                                    activeJoinUrl = `https://${selectedIp}:${activePort}/#${currentSecret}`;
+                                }
+                                qrImage.src = `/host/qr?ip=${encodeURIComponent(ip)}&t=${Date.now()}`;
+                                showToast(`Join link & QR now use ${ip}`);
+                                loadDiagnostics();
+                            });
+                            buttons.appendChild(b);
+                        });
+                        const notes = document.getElementById('diag-notes');
+                        notes.replaceChildren();
+                        (diag.notes || []).forEach((note) => {
+                            const li = document.createElement('li');
+                            li.textContent = note;
+                            notes.appendChild(li);
+                        });
+                    } catch (_) {}
+                }
+                loadDiagnostics();
                 """);
     }
 
@@ -549,12 +619,21 @@ public class HostDashboardController {
 
     @GetMapping(value = "/host/qr", produces = MediaType.IMAGE_PNG_VALUE)
     @ResponseBody
-    public ResponseEntity<byte[]> getQrCode() {
+    public ResponseEntity<byte[]> getQrCode(
+            @org.springframework.web.bind.annotation.RequestParam(value = "ip", required = false) String requestedIp) {
         ChunkCryptoEngine.SessionState session = cryptoEngine.getCurrentSession();
         String secret = session != null ? session.secretBase64 : "";
+        String hostIp = probe.getActiveIp();
+        if (requestedIp != null && !requestedIp.isBlank()) {
+            Map<String, Object> diag = probe.getDiagnostics();
+            Object candidates = diag.get("candidateIps");
+            if (candidates instanceof List<?> list && list.contains(requestedIp.trim())) {
+                hostIp = requestedIp.trim();
+            }
+        }
         String url = secret.isEmpty()
-                ? "https://" + probe.getActiveIp() + ":" + port + "/"
-                : "https://" + probe.getActiveIp() + ":" + port + "/#" + secret;
+                ? "https://" + hostIp + ":" + port + "/"
+                : "https://" + hostIp + ":" + port + "/#" + secret;
         byte[] qr = probe.generateQrCode(url);
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore().mustRevalidate())
@@ -618,6 +697,7 @@ public class HostDashboardController {
                     }
                     data.put("seats", pinService.getAllSeats().values().stream()
                             .map(s -> Map.of(
+                                    "seatId", s.seatId != null ? s.seatId : "",
                                     "clientIp", s.clientIp != null ? s.clientIp : "unknown",
                                     "completed", s.completed,
                                     "bytesTransferred", s.bytesTransferred.get(),
@@ -644,6 +724,33 @@ public class HostDashboardController {
         response.put("dropboxEnabled", cryptoEngine.toggleDropbox());
         response.put("inbox", session == null ? List.of() : dropboxInbox.listForSession(session.sessionId));
         return response;
+    }
+
+    @GetMapping("/host/diagnostics")
+    @ResponseBody
+    public ResponseEntity<Map<String, Object>> getDiagnostics() {
+        Map<String, Object> diag = new HashMap<>(probe.getDiagnostics());
+        ChunkCryptoEngine.SessionState session = cryptoEngine.getCurrentSession();
+        diag.put("hasActiveSession", session != null);
+        diag.put("activeSeats", pinService.getActiveSeats());
+        diag.put("locked", pinService.isLocked());
+        diag.put("dropboxEnabled", cryptoEngine.isDropboxEnabled());
+        diag.put("dropboxPrivacy", "plaintext-in-host-ram");
+        diag.put("maxUploadBytes", maxUploadBytes);
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header("Pragma", "no-cache")
+                .body(diag);
+    }
+
+    @PostMapping("/host/seats/{seatId}/revoke")
+    @ResponseBody
+    public ResponseEntity<Map<String, Object>> revokeSeat(@PathVariable String seatId) {
+        boolean revoked = pinService.revokeSeatById(seatId);
+        if (!revoked) {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok(Map.of("revoked", true, "seatId", seatId));
     }
 
     @PostMapping("/host/wipe")

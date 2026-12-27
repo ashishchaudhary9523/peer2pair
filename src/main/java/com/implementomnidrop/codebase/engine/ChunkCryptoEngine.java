@@ -34,6 +34,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -61,6 +62,7 @@ public class ChunkCryptoEngine {
     private final Sinks.Many<Boolean> dropboxStateChanges = Sinks.many().replay().latest();
 
     private SessionState currentSession;
+    private ScheduledFuture<?> activeWipeTask;
     private volatile Consumer<String> sessionWipeListener = ignored -> { };
 
     public static class SessionState {
@@ -115,7 +117,7 @@ public class ChunkCryptoEngine {
             filename = filename.substring(lastSep + 1);
         }
         filename = filename.replaceAll("[\\p{Cntrl}\\u0000-\\u001F\\u007F-\\u009F]", "").trim();
-        if (filename.isBlank()) {
+        if (filename.isBlank() || ".".equals(filename) || "..".equals(filename)) {
             return "unnamed-file";
         }
         return filename;
@@ -163,9 +165,13 @@ public class ChunkCryptoEngine {
                     .then(Mono.fromCallable(sealer::finish).subscribeOn(Schedulers.boundedElastic()))
                     .doOnSuccess(session -> {
                         synchronized (ChunkCryptoEngine.this) {
+                            cancelActiveWipeTask();
                             currentSession = session;
+                            activeWipeTask = scheduler.schedule(
+                                    () -> wipeIfSessionMatches(session.sessionId),
+                                    sessionTtl,
+                                    TimeUnit.SECONDS);
                         }
-                        scheduler.schedule(ChunkCryptoEngine.this::wipeNow, sessionTtl, TimeUnit.SECONDS);
                     })
                     .doOnError(error -> sealer.abort())
                     .doOnCancel(sealer::abort);
@@ -246,7 +252,8 @@ public class ChunkCryptoEngine {
             state.fileSha256 = bytesToHex(fullFileDigest.digest());
 
             long encryptedSize = Files.size(state.scratchFile);
-            if (encryptedSize > 0) {
+            // MappedByteBuffer is limited to 2 GiB; larger sessions use positional FileChannel reads.
+            if (encryptedSize > 0 && encryptedSize <= Integer.MAX_VALUE) {
                 try (FileChannel encryptedFile = FileChannel.open(state.scratchFile, StandardOpenOption.READ)) {
                     state.mappedBuffer = encryptedFile.map(FileChannel.MapMode.READ_ONLY, 0, encryptedSize);
                 }
@@ -269,13 +276,19 @@ public class ChunkCryptoEngine {
     }
 
     public synchronized SessionState createSession(Path sourceFile, String mimeType) throws Exception {
+        long sourceSize = Files.size(sourceFile);
+        if (sourceSize > maxUploadBytes) {
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,
+                    "Upload exceeds max limit of " + maxUploadBytes + " bytes");
+        }
         if (currentSession != null) wipeNow();
 
         SessionState state = new SessionState();
         state.sessionId = java.util.UUID.randomUUID().toString();
-        state.fileName = sourceFile.getFileName().toString();
+        state.fileName = sanitizeFilename(sourceFile.getFileName() != null
+                ? sourceFile.getFileName().toString() : "shared-file");
         state.mimeType = mimeType;
-        state.totalSize = Files.size(sourceFile);
+        state.totalSize = sourceSize;
         state.chunkSize = this.chunkSize;
         state.totalChunks = (int) Math.ceil((double) state.totalSize / state.chunkSize);
         state.baseIV = new byte[12];
@@ -298,41 +311,76 @@ public class ChunkCryptoEngine {
                 long pos = (long) i * state.chunkSize;
                 int len = (int) Math.min(state.chunkSize, state.totalSize - pos);
                 ByteBuffer buffer = ByteBuffer.allocate(len);
-                in.read(buffer, pos);
+                int offset = 0;
+                while (buffer.hasRemaining()) {
+                    int read = in.read(buffer, pos + offset);
+                    if (read < 0) {
+                        throw new IOException("Unexpected EOF while reading source file at offset " + (pos + offset));
+                    }
+                    offset += read;
+                }
                 byte[] plaintext = buffer.array();
                 
                 fullFileDigest.update(plaintext);
                 state.chunkHashes.add(bytesToHex(MessageDigest.getInstance("SHA-256").digest(plaintext)));
                 
                 byte[] ciphertext = encryptChunk(plaintext, i, state.aesKey, state.baseIV);
-                out.write(ByteBuffer.wrap(ciphertext));
+                ByteBuffer encBuf = ByteBuffer.wrap(ciphertext);
+                while (encBuf.hasRemaining()) {
+                    out.write(encBuf);
+                }
             }
         }
         
         state.fileSha256 = bytesToHex(fullFileDigest.digest());
-        state.mappedBuffer = FileChannel.open(state.scratchFile, StandardOpenOption.READ)
-                .map(FileChannel.MapMode.READ_ONLY, 0, Files.size(state.scratchFile));
-        
+        long encryptedSize = Files.size(state.scratchFile);
+        if (encryptedSize > 0 && encryptedSize <= Integer.MAX_VALUE) {
+            try (FileChannel encryptedFile = FileChannel.open(state.scratchFile, StandardOpenOption.READ)) {
+                state.mappedBuffer = encryptedFile.map(FileChannel.MapMode.READ_ONLY, 0, encryptedSize);
+            }
+        }
+
+        cancelActiveWipeTask();
         currentSession = state;
-        scheduler.schedule(this::wipeNow, sessionTtl, TimeUnit.SECONDS);
+        activeWipeTask = scheduler.schedule(
+                () -> wipeIfSessionMatches(state.sessionId),
+                sessionTtl,
+                TimeUnit.SECONDS);
         return state;
     }
 
     public synchronized SessionState sealFilesAsZip(List<Path> files) throws Exception {
         Path tempZip = Files.createTempFile("omnidrop-shipment-", ".zip");
-        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(tempZip))) {
-            for (Path file : files) {
-                zos.putNextEntry(new ZipEntry(file.getFileName().toString()));
-                Files.copy(file, zos);
-                zos.closeEntry();
+        try {
+            try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(tempZip))) {
+                for (Path file : files) {
+                    String safeEntryName = sanitizeFilename(file.getFileName() != null ? file.getFileName().toString() : "file");
+                    zos.putNextEntry(new ZipEntry(safeEntryName));
+                    Files.copy(file, zos);
+                    zos.closeEntry();
+                }
             }
+            return createSession(tempZip, "application/zip");
+        } finally {
+            Files.deleteIfExists(tempZip);
         }
-        SessionState session = createSession(tempZip, "application/zip");
-        Files.deleteIfExists(tempZip);
-        return session;
+    }
+
+    private synchronized void cancelActiveWipeTask() {
+        if (activeWipeTask != null) {
+            activeWipeTask.cancel(false);
+            activeWipeTask = null;
+        }
+    }
+
+    private synchronized void wipeIfSessionMatches(String sessionId) {
+        if (currentSession != null && currentSession.sessionId.equals(sessionId)) {
+            wipeNow();
+        }
     }
 
     public synchronized void wipeNow() {
+        cancelActiveWipeTask();
         if (currentSession != null) {
             String sessionId = currentSession.sessionId;
             currentSession.wipe();
@@ -402,6 +450,36 @@ public class ChunkCryptoEngine {
         cipher.updateAAD(aad.array());
         
         return cipher.doFinal(plaintext);
+    }
+
+    /**
+     * Reads one encrypted chunk by positional FileChannel I/O. Bounded memory (at most chunkSize + 16)
+     * and safe for scratch files larger than the 2 GiB MappedByteBuffer limit.
+     */
+    public ByteBuffer readChunk(SessionState state, int index) throws IOException {
+        if (state == null || state.scratchFile == null || index < 0 || index >= state.totalChunks) {
+            throw new IllegalArgumentException("Invalid chunk index or session");
+        }
+        long encryptedChunkSize = (long) state.chunkSize + 16L;
+        long pos = (long) index * encryptedChunkSize;
+        long fileSize = Files.size(state.scratchFile);
+        if (pos >= fileSize) {
+            throw new IOException("Chunk offset beyond encrypted scratch file");
+        }
+        int len = (int) Math.min(encryptedChunkSize, fileSize - pos);
+        ByteBuffer buffer = ByteBuffer.allocate(len);
+        try (FileChannel channel = FileChannel.open(state.scratchFile, StandardOpenOption.READ)) {
+            int offset = 0;
+            while (buffer.hasRemaining()) {
+                int read = channel.read(buffer, pos + offset);
+                if (read < 0) {
+                    throw new IOException("Unexpected EOF reading encrypted chunk " + index);
+                }
+                offset += read;
+            }
+        }
+        buffer.flip();
+        return buffer;
     }
 
     public synchronized SessionState getCurrentSession() {

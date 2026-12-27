@@ -2,6 +2,7 @@ package com.implementomnidrop.codebase.transport.lan;
 
 import com.implementomnidrop.codebase.engine.ChunkCryptoEngine;
 import com.implementomnidrop.codebase.engine.DropboxInboxService;
+import com.implementomnidrop.codebase.engine.NetworkInterfaceProbe;
 import com.implementomnidrop.codebase.engine.RoomPinService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Profile;
@@ -24,10 +25,11 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Locale;
@@ -47,6 +49,12 @@ public class LanBroadcastController {
     @Autowired
     private DropboxInboxService dropboxInbox;
 
+    @Autowired(required = false)
+    private NetworkInterfaceProbe probe;
+
+    @org.springframework.beans.factory.annotation.Value("${server.port:8443}")
+    private int port;
+
     @GetMapping("/mode")
     public Mono<ResponseEntity<HashMap<String, Object>>> getMode(ServerWebExchange exchange) {
         ChunkCryptoEngine.SessionState session = cryptoEngine.getCurrentSession();
@@ -63,7 +71,13 @@ public class LanBroadcastController {
         }
         res.put("locked", pinService.isLocked());
         res.put("dropboxEnabled", cryptoEngine.isDropboxEnabled());
+        res.put("dropboxPrivacy", "plaintext-in-host-ram");
         res.put("isLoopback", isLoopback);
+        if (probe != null) {
+            res.put("activeIp", probe.getActiveIp());
+            res.put("port", port);
+            res.put("candidateIps", probe.getDiagnostics().get("candidateIps"));
+        }
         return Mono.just(ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .header("Pragma", "no-cache")
@@ -119,7 +133,8 @@ public class LanBroadcastController {
     public Mono<ResponseEntity<HashMap<String, Object>>> uploadDropboxEntry(
             @RequestBody Flux<DataBuffer> content,
             @RequestHeader(value = "Authorization", required = false) String auth,
-            @RequestHeader(value = "X-File-Name", required = false) String encodedFileName) {
+            @RequestHeader(value = "X-File-Name", required = false) String encodedFileName,
+            ServerWebExchange exchange) {
         String token = extractToken(auth);
         RoomPinService.SeatRecord seat = token != null ? pinService.getSeat(token) : null;
         if (seat == null) {
@@ -138,6 +153,8 @@ public class LanBroadcastController {
         }
 
         String fileName = decodeDropboxFileName(encodedFileName);
+        boolean clientEncrypted = "1".equals(
+                exchange.getRequest().getHeaders().getFirst("X-Dropbox-E2EE"));
         return DataBufferUtils.join(content, dropboxInbox.getMaxEntryBytes())
                 .map(buffer -> {
                     byte[] bytes = new byte[buffer.readableByteCount()];
@@ -154,7 +171,7 @@ public class LanBroadcastController {
                         return ResponseEntity.status(HttpStatus.FORBIDDEN).<HashMap<String, Object>>build();
                     }
                     DropboxInboxService.Entry entry = dropboxInbox.add(
-                            session.sessionId, fileName, seat.clientIp, bytes);
+                            session.sessionId, fileName, seat.clientIp, bytes, clientEncrypted);
                     if (entry == null) {
                         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                                 .<HashMap<String, Object>>build();
@@ -163,6 +180,7 @@ public class LanBroadcastController {
                     response.put("received", true);
                     response.put("fileName", entry.fileName);
                     response.put("size", entry.getSize());
+                    response.put("e2ee", entry.encrypted);
                     return ResponseEntity.ok(response);
                 })
                 .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Empty Dropbox entry")))
@@ -232,32 +250,20 @@ public class LanBroadcastController {
             return Flux.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid chunk index"));
         }
 
-        return Flux.defer(() -> {
-            ByteBuffer source = session.mappedBuffer;
-            if (source == null) {
-                Flux<DataBuffer> notFound = Flux.error(
-                        new ResponseStatusException(HttpStatus.NOT_FOUND, "No active session"));
-                return notFound;
-            }
-            ByteBuffer mapped = source.duplicate();
-            int encChunkSize = session.chunkSize + 16;
-            long pos = (long) index * encChunkSize;
-            if (pos < 0 || pos >= mapped.capacity()) {
-                Flux<DataBuffer> badRequest = Flux.error(
-                        new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chunk out of bounds"));
-                return badRequest;
-            }
-            int len = (int) Math.min(encChunkSize, mapped.capacity() - pos);
-
-            mapped.position((int) pos);
-            mapped.limit((int) (pos + len));
-            ByteBuffer slice = mapped.slice();
-
-            DataBuffer buffer = DefaultDataBufferFactory.sharedInstance.wrap(slice);
-            seat.bytesTransferred.addAndGet(len);
-            seat.chunksCompleted.incrementAndGet();
-            return Flux.just(buffer);
-        });
+        boolean duplicate = !seat.requestedChunks.add(index);
+        return Mono.fromCallable(() -> cryptoEngine.readChunk(session, index))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMapMany(chunk -> {
+                    if (!duplicate) {
+                        seat.bytesTransferred.addAndGet(chunk.remaining());
+                        seat.chunksCompleted.incrementAndGet();
+                        pinService.notifySeatChanged();
+                    }
+                    DataBuffer wrapped = DefaultDataBufferFactory.sharedInstance.wrap(chunk);
+                    return Flux.just(wrapped);
+                })
+                .onErrorMap(IllegalArgumentException.class,
+                        error -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chunk out of bounds"));
     }
 
     @PostMapping("/verify")
@@ -293,16 +299,19 @@ public class LanBroadcastController {
         Object shaObj = body != null ? body.get("sha256") : null;
         String sha256 = shaObj instanceof String s ? s.trim().toLowerCase(Locale.ROOT) : null;
 
-        if (sha256 != null && session.fileSha256 != null && !sha256.equalsIgnoreCase(session.fileSha256)) {
-            ResponseEntity<Void> mismatch = ResponseEntity.status(422).build();
-            return Mono.just(mismatch);
+        if (sha256 == null || !sha256.matches("^[0-9a-f]{64}$")) {
+            return Mono.just(ResponseEntity.badRequest().build());
+        }
+        if (session.fileSha256 != null && !sha256.equalsIgnoreCase(session.fileSha256)) {
+            return Mono.just(ResponseEntity.status(422).build());
+        }
+        // A seat cannot claim completion without having requested every chunk.
+        if (completed && seat.requestedChunks.size() < session.totalChunks) {
+            return Mono.just(ResponseEntity.status(HttpStatus.CONFLICT).build());
         }
 
         seat.verifiedSha256 = sha256;
         seat.completed = completed;
-        if (completed) {
-            seat.chunksCompleted.set(session.totalChunks);
-        }
         pinService.notifySeatChanged();
         ResponseEntity<Void> ok = ResponseEntity.ok().build();
         return Mono.just(ok);

@@ -19,6 +19,7 @@ import org.springframework.web.reactive.socket.server.support.WebSocketHandlerAd
 import org.springframework.web.reactive.socket.server.upgrade.ReactorNettyRequestUpgradeStrategy;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.publisher.Sinks.EmitResult;
 import reactor.netty.http.server.WebsocketServerSpec;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
@@ -45,6 +46,10 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
     private static final Logger logger = LoggerFactory.getLogger(SignalingWebSocketHandler.class);
     private static final Pattern ROOM_HASH_PATTERN = Pattern.compile("^[0-9a-f]{64}$");
     private static final int MAX_PAYLOAD_BYTES = 64 * 1024; // 64 KiB strictly signaling-only
+    private static final int MAX_MESSAGES_PER_WINDOW = 180; // per peer per 10s
+    private static final long RATE_WINDOW_MS = 10_000L;
+    private static final int MAX_OUTBOUND_BUFFER = 256; // bounded per-peer signaling sink
+    private static final int MAX_ACTIVE_ROOMS = 512;
     private static final Set<String> RELAY_TYPES = Set.of("sdp-offer", "sdp-answer", "ice-candidate");
 
     private final ObjectMapper mapper = new ObjectMapper();
@@ -72,6 +77,8 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
         final WebSocketSession session;
         final Sinks.Many<String> outbound;
         final long joinedAt;
+        long windowStartMs = Instant.now().toEpochMilli();
+        int windowCount = 0;
 
         PeerEntry(String peerId, String role, Map<String, Object> meta, WebSocketSession session, Sinks.Many<String> outbound) {
             this.peerId = peerId;
@@ -80,6 +87,31 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
             this.session = session;
             this.outbound = outbound;
             this.joinedAt = Instant.now().toEpochMilli();
+        }
+
+        synchronized boolean emit(String json) {
+            if (json == null) return true;
+            EmitResult result = outbound.tryEmitNext(json);
+            if (result == EmitResult.FAIL_OVERFLOW || result == EmitResult.FAIL_ZERO_SUBSCRIBER) {
+                // Slow consumer: terminate this peer instead of growing unbounded memory.
+                outbound.tryEmitComplete();
+                session.close(CloseStatus.POLICY_VIOLATION).subscribe();
+                return false;
+            }
+            return result.isSuccess();
+        }
+
+        synchronized void complete() {
+            outbound.tryEmitComplete();
+        }
+
+        synchronized boolean allowMessage(long nowMs) {
+            if (nowMs - windowStartMs >= RATE_WINDOW_MS) {
+                windowStartMs = nowMs;
+                windowCount = 1;
+                return true;
+            }
+            return ++windowCount <= MAX_MESSAGES_PER_WINDOW;
         }
     }
 
@@ -114,7 +146,8 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
     @Override
     public Mono<Void> handle(WebSocketSession session) {
         final String peerId = generatePeerId();
-        final Sinks.Many<String> outbound = Sinks.many().unicast().onBackpressureBuffer();
+        final Sinks.Many<String> outbound = Sinks.many().unicast()
+                .onBackpressureBuffer(new java.util.concurrent.ArrayBlockingQueue<>(MAX_OUTBOUND_BUFFER));
         final String[] joinedRoomHash = {null};
 
         Mono<Void> sender = session.send(outbound.asFlux().map(session::textMessage))
@@ -193,6 +226,12 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
             return Mono.empty();
         }
 
+        if (rooms.size() >= MAX_ACTIVE_ROOMS && !rooms.containsKey(roomHash)) {
+            sendError(outbound, "server-capacity", "Signaling server is at room capacity. Try again later.");
+            outbound.tryEmitComplete();
+            return Mono.delay(Duration.ofMillis(50)).then(session.close(new CloseStatus(4002, "Server capacity")));
+        }
+
         String role = "receiver";
         Object roleObj = payload.get("role");
         if (roleObj instanceof String r && ("sender".equals(r) || "receiver".equals(r))) {
@@ -204,6 +243,7 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
         final boolean[] admitted = {false};
         final List<Map<String, Object>> existingPeers = new ArrayList<>();
         final List<PeerEntry> notifyPeers = new ArrayList<>();
+        final PeerEntry[] selfHolder = {null};
 
         rooms.compute(roomHash, (hash, existing) -> {
             RoomState room = existing != null ? existing : new RoomState(hash);
@@ -221,6 +261,7 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
                 notifyPeers.add(other);
             }
             PeerEntry entry = new PeerEntry(peerId, resolvedRole, meta, session, outbound);
+            selfHolder[0] = entry;
             room.peers.put(peerId, entry);
             room.lastActivityAt = Instant.now().toEpochMilli();
             admitted[0] = true;
@@ -241,7 +282,7 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
         welcome.put("peerId", peerId);
         welcome.put("role", resolvedRole);
         welcome.put("peers", existingPeers);
-        sendJson(outbound, welcome);
+        selfHolder[0].emit(toJson(welcome));
 
         Map<String, Object> joined = new LinkedHashMap<>();
         joined.put("type", "peer-joined");
@@ -253,7 +294,7 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
         String joinedJson = toJson(joined);
         if (joinedJson != null) {
             for (PeerEntry other : notifyPeers) {
-                other.outbound.tryEmitNext(joinedJson);
+                other.emit(joinedJson);
             }
         }
         return Mono.empty();
@@ -276,6 +317,16 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
             return Mono.empty();
         }
 
+        PeerEntry sender = room.peers.get(fromPeerId);
+        if (sender == null) {
+            sendError(senderOutbound, "not-in-room", "Join a room before sending signaling messages.");
+            return Mono.empty();
+        }
+        if (!sender.allowMessage(Instant.now().toEpochMilli())) {
+            sender.emit(toJson(Map.of("type", "error", "code", "rate-limited", "message", "Too many signaling messages.")));
+            return Mono.empty();
+        }
+
         Object toPeerObj = payload.get("toPeerId");
         if (!(toPeerObj instanceof String toPeerId) || toPeerId.isBlank()) {
             sendError(senderOutbound, "missing-target", "toPeerId is required for targeted relay.");
@@ -290,7 +341,6 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
 
         room.lastActivityAt = Instant.now().toEpochMilli();
 
-        PeerEntry sender = room.peers.get(fromPeerId);
         Map<String, Object> forwarded = new LinkedHashMap<>(payload);
         forwarded.put("type", type);
         forwarded.put("fromPeerId", fromPeerId);
@@ -302,7 +352,7 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
         forwarded.remove("peerId");
         forwarded.remove("roomHash");
 
-        sendJson(target.outbound, forwarded);
+        target.emit(toJson(forwarded));
         return Mono.empty();
     }
 
@@ -326,7 +376,7 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
             String leftJson = toJson(Map.of("type", "peer-left", "peerId", peerId));
             if (leftJson != null) {
                 for (PeerEntry other : remaining) {
-                    other.outbound.tryEmitNext(leftJson);
+                    other.emit(leftJson);
                 }
             }
         }
@@ -340,8 +390,8 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
                 if (evicted != null) {
                     logger.info("Evicting stale signaling room {}", hash.substring(0, 8));
                     for (PeerEntry peer : evicted.peers.values()) {
-                        sendError(peer.outbound, "room-expired", "Signaling room expired.");
-                        peer.outbound.tryEmitComplete();
+                        peer.emit(toJson(Map.of("type", "error", "code", "room-expired", "message", "Signaling room expired.")));
+                        peer.complete();
                         peer.session.close(CloseStatus.GOING_AWAY).subscribe();
                     }
                 }
@@ -362,7 +412,7 @@ public class SignalingWebSocketHandler implements WebSocketHandler {
     public void shutdown() {
         cleanupScheduler.shutdownNow();
         rooms.values().forEach(room -> room.peers.values().forEach(peer -> {
-            peer.outbound.tryEmitComplete();
+            peer.complete();
             peer.session.close(CloseStatus.GOING_AWAY).subscribe();
         }));
         rooms.clear();

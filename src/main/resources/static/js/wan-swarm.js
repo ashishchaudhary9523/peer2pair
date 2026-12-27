@@ -61,6 +61,169 @@
     let activeEncCache = null;
     let retryTimer = null;
     let statsTimer = null;
+    let reconnectTimer = null;
+    let reconnectAttempts = 0;
+    let pingTimer = null;
+    let serverDiagnostics = null;
+    const STATES = (global.TransferIntel && global.TransferIntel.STATES) || {
+        QUEUED: 'QUEUED', CONNECTING: 'CONNECTING', TRANSFERRING: 'TRANSFERRING',
+        PAUSED: 'PAUSED', RECONNECTING: 'RECONNECTING', VERIFYING: 'VERIFYING',
+        COMPLETED: 'COMPLETED', FAILED: 'FAILED', CANCELLED: 'CANCELLED'
+    };
+    let transferState = STATES.QUEUED;
+    let pauseRequested = false;
+    let activeTransferId = null;
+    let journalSaveAt = 0;
+    let encHaveBits = null;
+
+    function setTransferState(state) {
+        transferState = state;
+        const container = document.getElementById('wan-progress-container');
+        if (container) container.setAttribute('data-transfer-state', state);
+        const btnPause = document.getElementById('btn-wan-pause');
+        if (btnPause) {
+            const show = currentRole === 'receiver' && activeManifest
+                && (state === STATES.TRANSFERRING || state === STATES.RECONNECTING || state === STATES.PAUSED);
+            btnPause.style.display = show ? 'inline-flex' : 'none';
+            btnPause.textContent = state === STATES.PAUSED ? 'Resume' : 'Pause';
+        }
+    }
+
+    async function persistSwarmJournal(force) {
+        if (!activeTransferId || !activeManifest || !global.TransferJournal || currentRole !== 'receiver') return;
+        const now = Date.now();
+        if (!force && now - journalSaveAt < 1200) return;
+        journalSaveAt = now;
+        try {
+            await global.TransferJournal.saveTransfer({
+                transferId: activeTransferId,
+                mode: 'swarm',
+                fileName: activeManifest.fileName,
+                totalSize: activeManifest.totalSize,
+                chunkSize: activeManifest.chunkSize,
+                totalChunks: activeManifest.totalChunks,
+                fileSha256: activeManifest.fileSha256,
+                state: transferState,
+                completedBitmap: global.TransferJournal.encodeBitmap(haveBits || new Uint8Array(0)),
+                completedChunks: uniqueHaveCount,
+                cachedBitmap: global.TransferJournal.encodeBitmap(encHaveBits || new Uint8Array(0)),
+                opfsName: activeOutputStore && activeOutputStore.opfsName ? activeOutputStore.opfsName : null,
+                encCacheName: activeEncCache && activeEncCache.opfsName ? activeEncCache.opfsName : null,
+                chunksFromSender,
+                chunksFromPeers,
+                completedAt: transferState === STATES.COMPLETED ? now : undefined
+            });
+        } catch (_) {
+            // Journal is best-effort; integrity always enforced by AES-GCM + SHA-256.
+        }
+    }
+
+    function togglePause() {
+        if (currentRole !== 'receiver' || !activeManifest) return;
+        if (transferState === STATES.PAUSED) {
+            pauseRequested = false;
+            setTransferState(STATES.TRANSFERRING);
+            setReceiverStatus(`[${transferState}] Resuming from ${uniqueHaveCount}/${activeManifest.totalChunks} verified chunks...`);
+            scheduleRequests();
+        } else if (transferState === STATES.TRANSFERRING || transferState === STATES.RECONNECTING) {
+            pauseRequested = true;
+            for (const [idx, slot] of inFlight.entries()) {
+                if (slot.state === 'requested') inFlight.delete(idx);
+            }
+            setTransferState(STATES.PAUSED);
+            setReceiverStatus(`[${transferState}] Paused at ${uniqueHaveCount}/${activeManifest.totalChunks} verified chunks. Temporary copy kept for resume.`);
+            persistSwarmJournal(true);
+        }
+    }
+    const diagLog = global.Connectivity ? global.Connectivity.createDiagnosticLog() : null;
+    const overallQuality = global.Connectivity ? global.Connectivity.createQualityTracker() : null;
+
+    function logDiag(level, category, message, details) {
+        if (diagLog) diagLog.add(level, category, message, details);
+    }
+
+    function getSignalingStatusText() {
+        const el = document.getElementById(currentRole === 'sender' ? 'wan-sender-status' : 'wan-receiver-status');
+        return el ? (el.textContent || el.innerText || '') : '';
+    }
+
+    function getDiagnosticsReport() {
+        if (!global.Connectivity) return null;
+        const openPeers = Array.from(peers.values());
+        const iceSample = openPeers.find((p) => p.iceDiag) ? openPeers.find((p) => p.iceDiag).iceDiag.snapshot() : null;
+        const route = global.TransferIntel ? global.TransferIntel.evaluateRouteDecision({
+            openPeers: openPeers.filter((p) => p.dc && p.dc.readyState === 'open'),
+            turnConfigured: !!(serverDiagnostics && serverDiagnostics.turnConfigured),
+            stunConfigured: !!(serverDiagnostics && serverDiagnostics.stunConfigured),
+            forwardingEnabled: true,
+            chunksFromPeers,
+            concurrency: MAX_IN_FLIGHT_PER_PEER,
+            storageCheck: null
+        }) : null;
+        return global.Connectivity.compileReport({
+            mode: 'signaling',
+            serverConfig: serverDiagnostics || {},
+            wsState: ws ? (ws.readyState === WebSocket.OPEN ? 'open' : 'closed') : 'closed',
+            signalingStatus: getSignalingStatusText(),
+            peers: openPeers,
+            ice: iceSample,
+            quality: overallQuality ? overallQuality.snapshot() : null,
+            route,
+            log: diagLog ? diagLog.list() : []
+        });
+    }
+
+    function renderDiagnosticsPanel() {
+        const panel = document.getElementById('wan-diagnostics-panel');
+        if (!panel || panel.style.display === 'none') return;
+        const report = getDiagnosticsReport();
+        if (!report) {
+            panel.textContent = 'Diagnostics module unavailable.';
+            return;
+        }
+        const lines = [
+            `Route: ${report.routeDecision ? report.routeDecision.routeLabel : '—'}`,
+            `Signaling: ${report.signaling.state} • STUN: ${report.serverConfig.stunConfigured ? 'configured' : 'none'} • TURN: ${report.serverConfig.turnEphemeral ? 'ephemeral' : (report.serverConfig.turnConfigured ? 'configured' : 'none')}`,
+            `Measured speed: ${report.measuredQuality && report.measuredQuality.bytesPerSec ? global.WanSwarm.formatBytes(report.measuredQuality.bytesPerSec) + '/s' : '—'}`,
+            ...(report.routeDecision ? report.routeDecision.reasons : []),
+            '',
+            'Peers (measured control-ping RTT / ping loss / path):'
+        ];
+        if (report.peers.length === 0) {
+            lines.push('  No peers connected.');
+        } else {
+            for (const p of report.peers) {
+                lines.push(`  ${p.id} • ${p.role} • ${p.pathType} • RTT ${global.Connectivity.formatLatency(p.rttMs)} • ping loss ${global.Connectivity.formatLoss(p.pingLossPct)} • fails ${p.failureCount}`);
+            }
+        }
+        if (report.iceGathering) {
+            const c = report.iceGathering.candidates;
+            lines.push(`ICE: ${report.iceGathering.gatheringState}, ${report.iceGathering.gatheringMs ?? '—'} ms (host ${c.host}, srflx ${c.srflx}, relay ${c.relay})`);
+        }
+        if (report.problems.length > 0) {
+            lines.push('', 'Detected issues:');
+            for (const problem of report.problems) lines.push('  • ' + problem);
+        }
+        if (report.log.length > 0) {
+            lines.push('', 'Recent events:');
+            for (const entry of report.log.slice(-10)) {
+                lines.push(`  [${entry.at.slice(11, 19)}] ${entry.level}: ${entry.message}`);
+            }
+        }
+        panel.textContent = lines.join('\n');
+    }
+
+    function exportDiagnostics() {
+        const report = getDiagnosticsReport();
+        if (!report) return;
+        const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'omnidrop-diagnostics.json';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
     const inFlight = new Map(); // chunkIndex -> { peerId, sentAt, lastActivityAt, state: 'requested'|'decrypting'|'writing' }
     const badChunkPeers = new Map(); // chunkIndex -> Set<peerId>
     const chunkFailures = new Map(); // chunkIndex -> consecutive failure count
@@ -68,10 +231,14 @@
     // --- Crypto / Encoding Helpers ---
 
     function generateJoinCode() {
+        // Unbiased rejection sampling (32-char alphabet from 256 possible byte values)
+        const maxValid = 256 - (256 % UNAMBIGUOUS_CHARS.length);
         const array = new Uint8Array(6);
-        crypto.getRandomValues(array);
         let code = '';
         for (let i = 0; i < 6; i++) {
+            do {
+                crypto.getRandomValues(array.subarray(i, i + 1));
+            } while (array[i] >= maxValid);
             if (i === 3) code += '-';
             code += UNAMBIGUOUS_CHARS[array[i] % UNAMBIGUOUS_CHARS.length];
         }
@@ -114,8 +281,17 @@
             .join('');
     }
 
-    async function computeRoomHash(code) {
-        return sha256Hex(normalizeCode(code));
+    /**
+     * Zero-knowledge room authorization: derive the signaling room identifier from the
+     * 256-bit shared secret, NOT the 6-character human-readable code. The server never
+     * sees the secret; guessing a room requires 2^256 work instead of ~2^30.
+     */
+    async function computeRoomHash(secret) {
+        const key = (secret || '').trim();
+        if (!/^[A-Za-z0-9_-]{43}$/.test(key)) {
+            throw new Error('A valid 256-bit share key is required to join a signaling room.');
+        }
+        return sha256Hex('OmniDrop:v2:room:' + key);
     }
 
     function formatBytes(bytes) {
@@ -312,13 +488,38 @@
 
     // --- ICE Config ---
 
-    async function loadIceConfig() {
+    async function loadIceConfig(roomHash) {
         try {
-            const res = await fetch('/api/ice-config', { cache: 'no-store' });
+            const url = roomHash
+                ? '/api/ice-config?roomHash=' + encodeURIComponent(roomHash)
+                : '/api/ice-config';
+            const res = await fetch(url, { cache: 'no-store' });
             if (res.ok) {
                 const data = await res.json();
                 if (Array.isArray(data.iceServers)) {
                     iceServers = data.iceServers;
+                    const hasStun = iceServers.some((s) => Array.isArray(s.urls) ? s.urls.some((u) => u.startsWith('stun:')) : String(s.urls || '').startsWith('stun:'));
+                    const hasTurn = iceServers.some((s) => Array.isArray(s.urls) ? s.urls.some((u) => u.startsWith('turn')) : String(s.urls || '').startsWith('turn'));
+                    serverDiagnostics = {
+                        stunConfigured: hasStun,
+                        turnConfigured: hasTurn,
+                        turnEphemeral: !!data.turnEphemeral,
+                        turnCredentialTtlSeconds: data.turnCredentialTtlSeconds ?? null
+                    };
+                    logDiag('info', 'ice-config', 'Loaded ICE configuration', {
+                        hasStun, hasTurn, ephemeral: !!data.turnEphemeral,
+                        serverCount: iceServers.length
+                    });
+                    if (!hasStun && !hasTurn) {
+                        logDiag('warn', 'connectivity', global.Connectivity.explainFailure('NO_ICE_SERVERS'));
+                    } else if (!hasTurn) {
+                        logDiag('warn', 'connectivity', global.Connectivity.explainFailure('NO_TURN_RELAY'));
+                    }
+                    const diagRes = await fetch('/api/diagnostics', { cache: 'no-store' });
+                    if (diagRes.ok) {
+                        const diagData = await diagRes.json();
+                        serverDiagnostics = { ...serverDiagnostics, ...diagData };
+                    }
                     return;
                 }
             }
@@ -326,6 +527,8 @@
             // Offline or unreachable config endpoint; local host ICE candidates still work
         }
         iceServers = [];
+        serverDiagnostics = { stunConfigured: false, turnConfigured: false, turnEphemeral: false };
+        logDiag('warn', 'ice-config', 'ICE config unavailable; falling back to host candidates');
     }
 
     // --- Cleanup ---
@@ -348,6 +551,8 @@
 
     async function stopSession(silent) {
         cancelled = true;
+        pauseRequested = false;
+        setTransferState(STATES.CANCELLED);
         if (retryTimer) {
             clearInterval(retryTimer);
             retryTimer = null;
@@ -356,6 +561,15 @@
             clearInterval(statsTimer);
             statsTimer = null;
         }
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        if (pingTimer) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+        }
+        reconnectAttempts = 0;
         for (const peer of peers.values()) {
             closePeer(peer);
         }
@@ -374,7 +588,9 @@
 
         myPeerId = null;
         activeManifest = null;
+        activeTransferId = null;
         activeFile = null;
+        encHaveBits = null;
         haveBits = null;
         uniqueHaveCount = 0;
         isFinalizing = false;
@@ -408,6 +624,10 @@
         if (peer.pendingRequests) peer.pendingRequests.clear();
         if (peer.pendingIceCandidates) peer.pendingIceCandidates.length = 0;
         if (peer.pendingHave) peer.pendingHave.clear();
+        if (peer.pingTimer) {
+            clearInterval(peer.pingTimer);
+            peer.pingTimer = null;
+        }
         if (peer.dc) {
             try { peer.dc.close(); } catch (_) {}
             peer.dc = null;
@@ -432,7 +652,7 @@
         activeFile = file;
         activeCode = generateJoinCode();
         activeSecret = generateBase64UrlSecret();
-        activeRoomHash = await computeRoomHash(activeCode);
+        activeRoomHash = await computeRoomHash(activeSecret);
 
         const baseIVBytes = new Uint8Array(12);
         crypto.getRandomValues(baseIVBytes);
@@ -477,9 +697,25 @@
                 }
             }
 
+            // True full-file SHA-256 for every size, streamed in bounded slices (O(1) RAM)
             let fileSha256 = null;
-            if (file.size <= window.FileStore.FULL_HASH_MAX_BYTES) {
-                fileSha256 = await sha256Hex(await file.arrayBuffer());
+            if (file.size > 0 && window.Sha256Stream) {
+                const hasher = new window.Sha256Stream();
+                const reader = file.stream().getReader();
+                try {
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        for (let off = 0; off + (1 << 20) <= value.length; off += (1 << 20)) {
+                            hasher.update(value.subarray(off, off + (1 << 20)));
+                        }
+                        const rest = value.length % (1 << 20);
+                        if (rest > 0) hasher.update(value.subarray(value.length - rest));
+                    }
+                } finally {
+                    reader.releaseLock();
+                }
+                fileSha256 = hasher.hex();
             }
 
             console.log('[OmniDrop] Sender manifest ready', {
@@ -505,7 +741,7 @@
             uniqueHaveCount = totalChunks;
             isSeeding = true;
 
-            await loadIceConfig();
+            await loadIceConfig(activeRoomHash);
             connectSignaling(activeRoomHash, 'sender', {
                 fileName: activeManifest.fileName,
                 fileSize: activeManifest.totalSize
@@ -541,10 +777,17 @@
 
         await stopSession(true);
         cancelled = false;
+        pauseRequested = false;
+        setTransferState(STATES.CONNECTING);
         currentRole = 'receiver';
         activeCode = cleanCode.length === 6 ? `${cleanCode.slice(0, 3)}-${cleanCode.slice(3)}` : code.trim().toUpperCase();
         activeSecret = key;
-        activeRoomHash = await computeRoomHash(cleanCode);
+        try {
+            activeRoomHash = await computeRoomHash(activeSecret);
+        } catch (err) {
+            setReceiverStatus(err.message || 'Invalid decryption key.');
+            return;
+        }
         downloadStartedAt = Date.now();
         bytesDownloaded = 0;
 
@@ -556,7 +799,7 @@
         updateReceiverProgress(0, 'Connecting to signaling room...');
         setReceiverStatus(`Joining room ${activeCode}...`);
 
-        await loadIceConfig();
+        await loadIceConfig(activeRoomHash);
         connectSignaling(activeRoomHash, 'receiver', {});
         startPeriodicTimers();
     }
@@ -569,9 +812,13 @@
         }
 
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(`${protocol}//${window.location.host}/ws/signal`);
+        const socket = new WebSocket(`${protocol}//${window.location.host}/ws/signal`);
+        ws = socket;
 
-        ws.onopen = () => {
+        socket.onopen = () => {
+            if (ws !== socket) return;
+            reconnectAttempts = 0;
+            logDiag('info', 'signaling', 'Signaling WebSocket connected');
             sendSignal({
                 type: 'join-room',
                 roomHash,
@@ -580,8 +827,8 @@
             });
         };
 
-        ws.onmessage = async (event) => {
-            if (cancelled) return;
+        socket.onmessage = async (event) => {
+            if (cancelled || ws !== socket) return;
             let msg;
             try {
                 msg = JSON.parse(event.data);
@@ -626,15 +873,22 @@
 
             if (msg.type === 'error') {
                 const errMsg = msg.message || msg.code || 'Signaling error';
+                const code = (msg.code || '').toUpperCase();
+                const explanation = code.includes('ROOM') || code.includes('AUTH') || code.includes('NOT_IN_ROOM')
+                    ? global.Connectivity.explainFailure('ROOM_AUTH')
+                    : errMsg;
+                logDiag('error', 'signaling', explanation, { code: errMsg });
                 if (role === 'sender') {
-                    setSenderStatus(`Error: ${errMsg}`);
+                    setSenderStatus(`Error: ${explanation}`);
                 } else {
-                    setReceiverStatus(`Error: ${errMsg}`);
+                    setReceiverStatus(`Error: ${explanation}`);
                 }
             }
         };
 
-        ws.onerror = () => {
+        socket.onerror = () => {
+            if (ws !== socket) return;
+            logDiag('warn', 'signaling', global.Connectivity.explainFailure('SIGNALING_CLOSED'));
             if (role === 'sender') {
                 setSenderStatus('Signaling connection error.');
             } else {
@@ -644,16 +898,40 @@
             }
         };
 
-        ws.onclose = () => {
-            if (cancelled) return;
+        socket.onclose = (ev) => {
+            if (cancelled || ws !== socket) return;
+            ws = null;
+            logDiag('warn', 'signaling', global.Connectivity.explainFailure('SIGNALING_CLOSED'), { code: ev && ev.code });
             if (role === 'receiver' && !isSeeding) {
                 const btnRetry = document.getElementById('btn-wan-retry');
                 if (btnRetry) btnRetry.style.display = 'inline-flex';
-                if (peers.size === 0) {
-                    setReceiverStatus('Disconnected from signaling server.');
-                }
             }
+            scheduleSignalingReconnect(roomHash, role, meta);
         };
+    }
+
+    function scheduleSignalingReconnect(roomHash, role, meta) {
+        if (cancelled || !roomHash || reconnectTimer || reconnectAttempts >= 8) {
+            if (reconnectAttempts >= 8 && role === 'receiver' && !isSeeding) {
+                const msg = global.Connectivity.explainFailure('SIGNALING_EXHAUSTED');
+                logDiag('error', 'signaling', msg);
+                setReceiverStatus(msg);
+            }
+            return;
+        }
+        const delay = Math.min(15000, 750 * Math.pow(2, reconnectAttempts)) + Math.floor(Math.random() * 400);
+        reconnectAttempts++;
+        if (role === 'sender') {
+            setSenderStatus(`Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`);
+        } else if (!isSeeding) {
+            setReceiverStatus(`Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`);
+        }
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (!cancelled && activeRoomHash === roomHash && currentRole === role) {
+                connectSignaling(roomHash, role, meta);
+            }
+        }, delay);
     }
 
     function sendSignal(obj) {
@@ -708,6 +986,12 @@
         console.log(`[OmniDrop] Connecting to peer ${shortPeerId(remotePeerId)} (role=${remoteRole || 'receiver'}, polite=${polite}, initiator=${initiator})`);
 
         const pc = new RTCPeerConnection({ iceServers });
+        const iceDiag = global.Connectivity ? global.Connectivity.createIceDiagnostics((snap) => {
+            if (snap.failureReason && snap.iceConnectionState === 'failed') {
+                logDiag('error', 'ice', snap.failureReason, { peerId: shortPeerId(remotePeerId) });
+            }
+            renderDiagnosticsPanel();
+        }) : null;
         const peer = {
             peerId: remotePeerId,
             role: remoteRole || 'receiver',
@@ -726,9 +1010,16 @@
             lastDataAt: Date.now(),
             completed: remoteRole === 'sender',
             pathType: 'Connecting',
+            rttMs: null,
+            pingLossPct: null,
+            failureCount: 0,
+            quality: global.Connectivity ? global.Connectivity.createQualityTracker() : null,
+            iceDiag,
+            pingTimer: null,
             sendQueue: [],
             closed: false
         };
+        if (iceDiag) iceDiag.attach(pc);
         peers.set(remotePeerId, peer);
 
         pc.onicecandidate = (e) => {
@@ -883,8 +1174,19 @@
             if (haveBits) {
                 sendJson(peer, { type: 'bitfield', bitfield: encodeBitfield(haveBits) });
             }
+            if (!peer.pingTimer) {
+                const sendPing = () => {
+                    if (peer.closed || !peer.dc || peer.dc.readyState !== 'open') return;
+                    const id = peer.quality ? peer.quality.nextPingId() : 0;
+                    if (peer.quality) peer.quality.observePingSent(id, Date.now());
+                    sendJson(peer, { type: 'diag-ping', id, t: Date.now() });
+                };
+                sendPing();
+                peer.pingTimer = setInterval(sendPing, 3000);
+            }
             updatePeerStats(peer);
             renderPeerList();
+            renderDiagnosticsPanel();
             scheduleRequests();
         };
 
@@ -980,6 +1282,22 @@
             return;
         }
 
+        if (msg.type === 'diag-ping') {
+            sendJson(peer, { type: 'diag-pong', id: msg.id, t: msg.t });
+            return;
+        }
+
+        if (msg.type === 'diag-pong') {
+            if (peer.quality && typeof msg.id === 'number') {
+                const rtt = peer.quality.observePong(msg.id, Date.now());
+                if (rtt !== null) peer.rttMs = rtt;
+                const snap = peer.quality.snapshot();
+                peer.pingLossPct = snap.pingLossPct;
+                renderDiagnosticsPanel();
+            }
+            return;
+        }
+
         if (msg.type === 'manifest') {
             if (currentRole === 'receiver' && !activeManifest && msg.manifest) {
                 await onReceiverManifest(msg.manifest);
@@ -1042,13 +1360,30 @@
 
     async function onReceiverManifest(manifest) {
         activeManifest = manifest;
-        haveBits = new Uint8Array(manifest.totalChunks);
-        uniqueHaveCount = 0;
         isFinalizing = false;
         isSeeding = false;
         transferFailed = false;
         duplicatesIgnored = 0;
         chunkFailures.clear();
+
+        const tag = String(manifest.fileSha256 || activeCode || '').slice(0, 24);
+        activeTransferId = global.TransferJournal
+            ? global.TransferJournal.makeTransferId('swarm', tag, manifest.fileName, manifest.totalSize, manifest.totalChunks)
+            : null;
+        const prior = activeTransferId && global.TransferJournal
+            ? await global.TransferJournal.getTransfer(activeTransferId)
+            : null;
+        const canResume = !!(prior && prior.fileSha256 === manifest.fileSha256
+            && prior.totalChunks === manifest.totalChunks && prior.chunkSize === manifest.chunkSize
+            && prior.opfsName && global.FileStore.isOpfsAvailable());
+
+        haveBits = canResume
+            ? global.TransferJournal.decodeBitmap(prior.completedBitmap, manifest.totalChunks)
+            : new Uint8Array(manifest.totalChunks);
+        uniqueHaveCount = canResume ? global.TransferJournal.countBitmap(haveBits) : 0;
+        encHaveBits = canResume && prior.cachedBitmap
+            ? global.TransferJournal.decodeBitmap(prior.cachedBitmap, manifest.totalChunks)
+            : new Uint8Array(manifest.totalChunks);
 
         try {
             const baseIVBytes = base64ToUint8(manifest.baseIV);
@@ -1060,12 +1395,26 @@
                 mimeType: manifest.mimeType,
                 chunkSize: manifest.chunkSize,
                 totalSize: manifest.totalSize,
-                prefix: 'swarm'
+                prefix: 'swarm',
+                resumeName: canResume ? prior.opfsName : null,
+                preserveExisting: canResume
             });
             activeEncCache = await window.FileStore.createEncryptedSlotCache({
                 slotSize: manifest.chunkSize + GCM_TAG_BYTES,
-                prefix: 'swarm-enc'
+                prefix: 'swarm-enc',
+                resumeName: canResume && prior.encCacheName ? prior.encCacheName : null,
+                preserveExisting: canResume && !!prior.encCacheName,
+                cachedBitmap: canResume ? prior.cachedBitmap : null,
+                totalChunks: manifest.totalChunks,
+                totalSize: manifest.totalSize
             });
+            if (canResume && activeOutputStore.mode !== 'opfs') {
+                haveBits = new Uint8Array(manifest.totalChunks);
+                uniqueHaveCount = 0;
+                encHaveBits = new Uint8Array(manifest.totalChunks);
+            }
+            setTransferState(uniqueHaveCount >= manifest.totalChunks ? STATES.VERIFYING : STATES.TRANSFERRING);
+            await persistSwarmJournal(true);
 
             // Apply any bitfield/have messages buffered from fellow receivers before manifest arrived
             for (const p of peers.values()) {
@@ -1087,18 +1436,19 @@
             }
 
             const storageLabel = activeOutputStore.mode === 'opfs' ? 'OPFS' : 'in-memory Blob';
-            setReceiverStatus(`Downloading ${manifest.fileName} (${formatBytes(manifest.totalSize)}) via ${storageLabel}...`);
+            setReceiverStatus(`[${transferState}] Downloading ${manifest.fileName} (${formatBytes(manifest.totalSize)}) via ${storageLabel}${uniqueHaveCount ? `, resuming ${uniqueHaveCount} verified chunks` : ''}...`);
 
-            // Send our empty bitfield so peers know we are ready
+            // Advertise verified chunks (empty if fresh) so peers know what we have
             broadcastJson({ type: 'bitfield', bitfield: encodeBitfield(haveBits) });
 
-            if (manifest.totalChunks === 0) {
+            if (uniqueHaveCount >= manifest.totalChunks) {
                 await finalizeReceiverDownload();
-            } else {
+            } else if (!pauseRequested) {
                 scheduleRequests();
             }
         } catch (err) {
-            setReceiverStatus('Initialization failed: ' + (err.message || err));
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] Initialization failed: ` + (err.message || err));
             const btnRetry = document.getElementById('btn-wan-retry');
             if (btnRetry) btnRetry.style.display = 'inline-flex';
         }
@@ -1249,6 +1599,7 @@
             // Zero swarm poisoning: only store & advertise AFTER AES-GCM + SHA-256 verification succeeds
             if (activeEncCache) {
                 await activeEncCache.put(index, rawEncryptedCopy);
+                if (encHaveBits && encHaveBits.length > index) encHaveBits[index] = 1;
             }
             if (activeOutputStore) {
                 await activeOutputStore.writeChunk(index, result.decrypted);
@@ -1268,6 +1619,7 @@
             }
             chunkFailures.delete(index);
             bytesDownloaded += plainByteLength;
+            if (overallQuality) overallQuality.observeBytes(plainByteLength);
 
             if (peer.role === 'sender') {
                 chunksFromSender++;
@@ -1278,6 +1630,7 @@
             // Advertise verified chunk immediately so other swarm peers can pull it from us
             broadcastJson({ type: 'have', index });
 
+            await persistSwarmJournal(false);
             updateReceiverUiStats();
 
             if (uniqueHaveCount >= activeManifest.totalChunks) {
@@ -1292,6 +1645,10 @@
             const reason = (err && (err.message || err.name)) || String(err);
             const attempt = (chunkFailures.get(index) || 0) + 1;
             chunkFailures.set(index, attempt);
+            peer.failureCount = (peer.failureCount || 0) + 1;
+            logDiag('warn', 'chunk', `Chunk ${index} failed (attempt ${attempt}/${MAX_CHUNK_FAILURES})`, {
+                peerId: shortPeerId(peer.peerId), attempt, reason
+            });
             console.error(`[OmniDrop] Chunk ${index} failed verification/write (attempt ${attempt}/${MAX_CHUNK_FAILURES}, peer=${shortPeerId(peer.peerId)}): ${reason}`);
 
             if (!badChunkPeers.has(index)) badChunkPeers.set(index, new Set());
@@ -1475,6 +1832,11 @@
             const remote = stats.get(selectedPair.remoteCandidateId);
             const isRelay = (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay');
             peer.pathType = isRelay ? 'Relayed' : 'Direct';
+            if (peer.quality) peer.quality.setPathType(peer.pathType);
+            if (typeof selectedPair.currentRoundTripTime === 'number' && selectedPair.currentRoundTripTime >= 0) {
+                const measured = Math.round(selectedPair.currentRoundTripTime * 1000);
+                if (peer.rttMs === null) peer.rttMs = measured;
+            }
         } catch (_) {
             // Browser may not expose candidate-pair stats
         }
@@ -1567,6 +1929,15 @@
         return activeCode;
     }
 
+    window.addEventListener('online', () => {
+        logDiag('info', 'network', 'Browser reports online; resuming connectivity checks');
+        if (currentRole && !cancelled && !ws) scheduleSignalingReconnect(activeRoomHash, currentRole, {});
+        renderDiagnosticsPanel();
+    });
+    window.addEventListener('offline', () => {
+        logDiag('warn', 'network', global.Connectivity ? global.Connectivity.explainFailure('OFFLINE') : 'Network offline');
+        renderDiagnosticsPanel();
+    });
     window.addEventListener('beforeunload', () => {
         if (ws) {
             try { ws.close(); } catch (_) {}
@@ -1585,6 +1956,9 @@
         getActiveSecret,
         getActiveCode,
         formatBytes,
-        showToast
+        showToast,
+        getDiagnosticsReport,
+        renderDiagnosticsPanel,
+        exportDiagnostics
     };
 })(typeof window !== 'undefined' ? window : this);

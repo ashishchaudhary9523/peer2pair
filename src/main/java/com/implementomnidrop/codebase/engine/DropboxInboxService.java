@@ -20,7 +20,12 @@ public class DropboxInboxService {
 
     private final Map<String, Entry> entries = new LinkedHashMap<>();
 
-    public synchronized Entry add(String sessionId, String fileName, String uploader, byte[] content) {
+    public Entry add(String sessionId, String fileName, String uploader, byte[] content) {
+        return add(sessionId, fileName, uploader, content, false);
+    }
+
+    public synchronized Entry add(String sessionId, String fileName, String uploader, byte[] content,
+                                  boolean encrypted) {
         if (entries.size() >= maxEntries) {
             return null;
         }
@@ -30,7 +35,8 @@ public class DropboxInboxService {
                 ChunkCryptoEngine.sanitizeFilename(fileName),
                 uploader == null || uploader.isBlank() ? "unknown" : uploader,
                 System.currentTimeMillis(),
-                content.clone());
+                content.clone(),
+                encrypted);
         entries.put(entry.id, entry);
         return entry;
     }
@@ -44,7 +50,8 @@ public class DropboxInboxService {
                         "fileName", entry.fileName,
                         "uploader", entry.uploader,
                         "size", entry.content.length,
-                        "createdAt", entry.createdAt));
+                        "createdAt", entry.createdAt,
+                        "e2ee", entry.encrypted));
             }
         }
         return result;
@@ -69,15 +76,18 @@ public class DropboxInboxService {
         public final String fileName;
         public final String uploader;
         public final long createdAt;
+        public final boolean encrypted;
         private final byte[] content;
 
-        private Entry(String id, String sessionId, String fileName, String uploader, long createdAt, byte[] content) {
+        private Entry(String id, String sessionId, String fileName, String uploader, long createdAt,
+                      byte[] content, boolean encrypted) {
             this.id = id;
             this.sessionId = sessionId;
             this.fileName = fileName;
             this.uploader = uploader;
             this.createdAt = createdAt;
             this.content = content;
+            this.encrypted = encrypted;
         }
 
         public byte[] getContent() {

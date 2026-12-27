@@ -8,7 +8,7 @@ This guide documents the complete, local-first OmniDrop implementation. Both **L
 
 OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 4.2.1, and Reactor Netty WebFlux with `.properties` configuration only (no YAML).
 
-- **LAN Mode (`--mode=lan`, default):** Streams raw binary uploads from a loopback-only host dashboard (`/host`), encrypts each 64 KiB chunk into an ephemeral scratch file before writing anything to disk, serves slices via `MappedByteBuffer` over in-memory HTTPS (port `8443`), and pairs devices with a QR code (`#<secret>`) plus a rotating 4-digit PIN. Also includes a fixed engine-wide reverse Dropbox RAM inbox (`1 MiB`/entry, `50` entries max).
+- **LAN Mode (`--mode=lan`, default):** Streams raw binary uploads from a loopback-only host dashboard (`/host`), encrypts each 64 KiB chunk into an ephemeral scratch file before writing anything to disk, serves encrypted slices via bounded positional `FileChannel` reads (safe beyond 2 GiB, ≤ 64 KiB + 16 bytes per request) over HTTPS (port `8443`), and pairs devices with a QR code (`#<secret>`) plus a rotating 4-digit PIN. Also includes a fixed engine-wide reverse Dropbox RAM inbox (`1 MiB`/entry, `50` entries max).
 - **Signaling P2P Swarm Mode (`--mode=signaling`):** Uses the server strictly for WebSocket matchmaking (`/ws/signal`) and ICE configuration (`/api/ice-config`). Zero file bytes ever touch the server. Peers exchange encrypted 64 KiB chunks directly over WebRTC `RTCDataChannel` using targeted signaling, rarest-first scheduling, zero-poisoning per-chunk verification, and OPFS-backed forwarding.
 
 ### Exact dependencies (`pom.xml`)
@@ -98,25 +98,28 @@ OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 
 6. `RoomPinService` maintains a rotating 4-digit HMAC PIN (every 15 seconds), 3-strike per-IP ban, 20-seat cap, room lock toggle, and thread-safe `AtomicLong` / `AtomicInteger` byte and chunk counters.
 7. A receiver opens `https://<LAN-IP>:8443/#<secret>`, enters the PIN (`POST /api/join`), fetches `/api/manifest`, and downloads chunks across 3 concurrent lanes (with up to 2 retries per chunk).
 8. `crypto-worker.js` decrypts each chunk and verifies its SHA-256 hash. `file-store.js` streams decrypted chunks into **OPFS** (`navigator.storage.getDirectory()`) when available in a secure context, or falls back safely to an in-memory `Blob`.
-9. After all chunks verify (plus a full-file SHA-256 check for files ≤ 100 MiB), the receiver posts to `POST /api/verify`. `RoomPinService` immediately triggers `/host/events` SSE so `/host` flips from `⏳ Streaming` to `✅ Verified` right away (backed by a 1-second recovery tick).
+9. After all chunks verify (plus a true streaming full-file SHA-256 check for all file sizes via `sha256-stream.js`), the receiver posts to `POST /api/verify` with the computed SHA-256. The server rejects missing, malformed, or mismatched hashes (`400`/`422`) and rejects completion unless every chunk was requested (`409`). `RoomPinService` immediately triggers `/host/events` SSE so `/host` flips from `⏳ Streaming` to `✅ Verified` right away (backed by a 1-second recovery tick).
 10. The receiver sees persistent **`Save <filename>`**, **`Share / Save to Photos`** (when supported), and **`Clear Temporary Copy`** buttons. The host session wipes itself after 300 seconds (5 minutes) or immediately on **`Wipe Session`** (zero-filling and deleting the `.enc` file, resetting seats, and clearing that session's Dropbox inbox). The engine-wide Dropbox toggle persists across file replacements and wipes.
 
 ### Signaling Peer-to-Peer Swarm Mode end-to-end flow
 
 1. **Strong key separation:** When the Sender picks a file, `wan-swarm.js` generates:
-   - A 6-character unambiguous room code formatted `ABC-234` → normalized (`ABC234`) → `roomHash = SHA-256(normalizedCode)` sent over `/ws/signal` strictly for matchmaking.
-   - A 32-byte random Base64URL secret kept strictly in the URL fragment: `#code=ABC-234&key=<secret>` (never sent to the server).
+   - A 6-character unambiguous human-readable room code formatted `ABC-234` (display only; **not** used for room authorization).
+   - `roomHash = SHA-256("OmniDrop:v2:room:" + secret)` derived from the 256-bit key and sent over `/ws/signal` strictly for matchmaking; the secret itself never leaves the browser. This raises room-join guessing from ~2^30 (code) to 2^256.
+   - A 32-byte random Base64URL secret kept strictly in the URL fragment: `#code=ABC-234&key=<secret>` (never sent to the server; required to derive `roomHash`).
+   - The 6-char code uses unbiased rejection sampling over the 32-character unambiguous alphabet.
    - A random 12-byte `baseIV` included in the peer-to-peer manifest.
-2. **Low-memory Sender preparation:** The Sender never reads the entire file into heap RAM at once. It slices the `File` lazily in 65,536-byte chunks (`file.slice(...)`), computes per-chunk SHA-256 hashes (plus full-file SHA-256 for files ≤ 100 MiB), renders a client-side QR code via `qr-mini.js`, and keeps only a bounded 64-chunk (~4 MiB) LRU cache of encrypted chunks.
+   - The sender copies the full **Share Link** (or QR), which includes the 256-bit key needed both to decrypt and to authorize the signaling room.
+2. **Low-memory Sender preparation:** The Sender never reads the entire file into heap RAM at once. It slices the `File` lazily in 65,536-byte chunks (`file.slice(...)`), computes per-chunk SHA-256 hashes plus a true streaming full-file SHA-256 for every size (O(1) RAM), renders a client-side QR code via `qr-mini.js`, and keeps only a bounded 64-chunk (~4 MiB) LRU cache of encrypted chunks.
 3. **ICE & targeted WebSocket matchmaking:** Both Sender and Receivers fetch `iceServers` from `GET /api/ice-config` (gracefully defaulting to `[]` if unreachable so `localhost` host candidates still connect). They connect to `/ws/signal`, receive a server-generated `peerId` in `welcome`, and exchange `sdp-offer`, `sdp-answer`, and `ice-candidate` messages routed **strictly by `toPeerId`** with `fromPeerId` stamped server-side. Oversized messages (> 64 KiB), unknown types, invalid room hashes, and excess joins beyond `omnidrop.max-seats` are rejected.
 4. **WebRTC DataChannel mesh & glare handling:** Peers negotiate `RTCPeerConnection` + ordered binary `RTCDataChannel` (`omnidrop-swarm`) using deterministic polite/impolite glare handling based on `peerId` comparison. Senders accept up to 20 peers; receivers keep up to 6 active mesh connections.
-5. **Compact binary framing & rarest-first scheduler:** Control messages (`manifest`, Base64 bitfield `bitfield`, `have`, `request`, `complete`, `not-found`) travel as JSON text frames. Encrypted chunks travel as raw binary frames: `[0x01][4-byte BE chunkIndex][ciphertext + 16-byte GCM tag]` (zero Base64 bloat). Each receiver runs a **rarest-first** picker with random tie-breaking across peers, up to 4 in-flight requests per peer, and backpressure (`bufferedAmountLowThreshold = 256 KiB`, `MAX_BUFFERED_AMOUNT = 1 MiB`).
+5. **Compact binary framing & rarest-first scheduler:** Control messages (`manifest`, Base64 bitfield `bitfield`, `have`, `request`, `complete`, `not-found`) travel as JSON text frames. Encrypted chunks travel as raw binary frames: `[0x01][4-byte BE chunkIndex][ciphertext + 16-byte GCM tag]` (zero Base64 bloat). Each receiver runs a **rarest-first** picker with random tie-breaking across peers, up to 16 in-flight requests per peer (up to 64 decrypting/writing chunks), and backpressure (`bufferedAmountLowThreshold = 1 MiB`, `MAX_BUFFERED_AMOUNT = 4 MiB`).
 6. **Zero swarm poisoning & OPFS forwarding:** When a receiver gets chunk `i` from *any* peer (sender or another receiver), `crypto-worker.js` decrypts and checks `chunkHashes[i]` **first**. Only after verification succeeds does the receiver:
    - Cache the verified **encrypted** chunk in `file-store.js`'s OPFS-backed slot cache (~4 MiB hot RAM LRU) so it can forward chunks to other peers at minimal RAM cost.
    - Write the **decrypted** chunk into the OPFS output file (or fallback `Blob`).
    - Broadcast `have(i)` to all open peers.
    - If verification fails, the chunk is discarded and re-requested from a different peer.
-7. **Fault tolerance & seeding:** Disconnected peers or requests timing out after 8 seconds immediately release their pending slots for retry from another peer. Once complete, the receiver verifies full-file SHA-256 (for files ≤ 100 MiB), displays **`Save <filename>`**, **`Share / Save to Photos`** (if supported), and **`Clear Temporary Copy`**, and continues seeding encrypted chunks while the tab remains open.
+7. **Fault tolerance & seeding:** Disconnected peers or requests timing out after 10 seconds (30-second hard cap) immediately release their pending slots for retry from another peer; signaling reconnects automatically with bounded exponential backoff. Once complete, the receiver verifies a true streaming full-file SHA-256 for all file sizes, displays **`Save <filename>`**, **`Share / Save to Photos`** (if supported), and **`Clear Temporary Copy`**, and continues seeding encrypted chunks while the tab remains open.
 
 ### Unified Cross-Language Crypto Contract (`ChunkCryptoEngine.java` ↔ `crypto-worker.js`)
 
@@ -131,7 +134,7 @@ OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 
 | Base IV | 12 random bytes (Base64-encoded in manifest / join response). |
 | Per-chunk IV | Copy `baseIV[0..11]`; XOR `uint64_be(chunkIndex)` into `chunkIV[4..11]`. |
 | AAD | 4-byte big-endian signed `chunkIndex`. |
-| Digests | Lowercase hex `SHA-256` per plaintext chunk and for the full file (full-file browser check runs up to 100 MiB). |
+| Digests | Lowercase hex `SHA-256` per plaintext chunk and for the full file; browser computes the full-file digest via `sha256-stream.js` in O(1) RAM for all sizes. |
 | Encrypted chunk layout | Raw ciphertext bytes followed immediately by the 16-byte GCM tag. |
 
 ---
@@ -313,16 +316,23 @@ Rate-limited via Bucket4j (`60` handshakes/min/IP). Max message payload: **64 Ki
 | `application-signaling.properties` | `omnidrop.ice-servers.stun-urls` | `${STUN_URLS:stun:stun.l.google.com:19302}` | Comma-separated STUN URLs (blanks ignored). |
 | `application-signaling.properties` | `omnidrop.ice-servers.turn-url` | `${TURN_URL:}` | Optional TURN URL (omitted when blank). |
 | `application-signaling.properties` | `omnidrop.ice-servers.turn-user` | `${TURN_USER:}` | Optional TURN username. |
-| `application-signaling.properties` | `omnidrop.ice-servers.turn-credential` | `${TURN_CREDENTIAL:}` | Optional TURN credential. |
+| `application-signaling.properties` | `omnidrop.ice-servers.turn-credential` | `${TURN_CREDENTIAL:}` | Static TURN credential (ignored unless `allow-static-turn-credentials=true`). |
+| `application-signaling.properties` | `omnidrop.ice-servers.turn-shared-secret` | `${TURN_SHARED_SECRET:}` | Coturn REST API secret for short-lived HMAC credentials. |
+| `application-signaling.properties` | `omnidrop.turn-credential-ttl-seconds` | `600` | Ephemeral TURN credential TTL (clamped to 60–3600 s). |
+| `application-signaling.properties` | `omnidrop.signaling.allow-static-turn-credentials` | `false` | Disables long-lived static TURN credentials by default. |
+| `application.properties` | `omnidrop.seat-ttl-seconds` | `300` | LAN seat token lifetime. |
 
 ### Security guardrails & browser limits
-- **CSP:** `default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'` (zero inline `onclick` handlers).
+- **CSP:** `default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self' ws://<host> wss://<host>; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'; object-src 'none'; frame-ancestors 'none'` (zero inline `onclick` handlers; WebSocket connections locked to the current host).
 - **Response headers:** `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`.
 - **DNS rebinding protection (LAN mode):** Only accepts `Host` matching active LAN IP, `127.0.0.1`, `localhost`, `[::1]`, or `roomdrop.local`.
 - **Path traversal rejection:** Requests containing `..` return `403`.
 - **OPFS fallback:** Some private-browsing contexts (e.g., older/private Safari sessions) restrict OPFS `createWritable()`. `file-store.js` detects failure automatically and falls back to an in-memory `Blob`.
-- **Full-file SHA-256 cap:** Every chunk is always SHA-256 verified regardless of file size; the extra whole-file SHA-256 pass in browser RAM is capped at **100 MiB** to avoid doubling memory on large videos.
-[
+- **Full-file SHA-256 for all sizes:** `sha256-stream.js` computes an incremental FIPS 180-4 SHA-256 over `File.stream()` slices (1 MiB at a time), so integrity is never silently skipped for large files.
+- **TURN credentials:** Configure `omnidrop.ice-servers.turn-shared-secret` (coturn `--use-auth-secret`) to issue short-lived HMAC-SHA1 credentials scoped to a room hash via `/api/ice-config?roomHash=...`. Static TURN credentials are disabled by default (`omnidrop.signaling.allow-static-turn-credentials=false`); set it to `true` only for a private test relay.
+- **LAN seat expiry:** Seat tokens expire after `omnidrop.seat-ttl-seconds` (default `300`), are pruned on `/api/join`, `/api/chunk`, `/api/verify`, `/api/dropbox`, `/api/manifest`, and dashboard events.
+- **Dropbox privacy:** Plaintext submissions live in host RAM until session wipe; enable the receiver's **E2EE** checkbox to upload AES-256-GCM ciphertext (IV prefixed to payload) that the host cannot read without the room secret.
+
 ---
 
 ## 7. Verification Checklist & Troubleshooting
@@ -368,4 +378,5 @@ curl -i http://127.0.0.1:8080/api/ice-config
 | `422` on `/api/verify` | Final SHA-256 mismatch | Retry the download and check network stability. |
 | `429 Too Many Requests` | Bucket4j limit hit or room full (`20` seats) | Wait a minute for rate-limit tokens or wipe/reopen room. |
 | Signaling asks for "Decryption Key" | Opened `#code=...` without `#key=` or typed code manually | Click **`Copy Key`** on the Sender tab and paste it, or use the full share link/QR. |
-]()
+| `409` on `/api/verify` | Reported completion without requesting all chunks | Re-download missing chunks before marking the seat complete. |
+| Signaling room join fails after restart/copy error | Room hash is derived from the 256-bit key, not the 6-char code | Re-copy the full Share Link/QR or paste the exact Decryption Key. |

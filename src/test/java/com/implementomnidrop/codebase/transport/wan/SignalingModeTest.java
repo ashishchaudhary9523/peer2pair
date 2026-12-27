@@ -34,7 +34,8 @@ import static org.junit.jupiter.api.Assertions.*;
                 "omnidrop.ice-servers.stun-urls=stun:stun1.example:3478, , stun:stun2.example:3478",
                 "omnidrop.ice-servers.turn-url=turn:turn.example:3478",
                 "omnidrop.ice-servers.turn-user=omni",
-                "omnidrop.ice-servers.turn-credential=secret"
+                "omnidrop.ice-servers.turn-credential=secret",
+                "omnidrop.signaling.allow-static-turn-credentials=true"
         }
 )
 @ActiveProfiles("signaling")

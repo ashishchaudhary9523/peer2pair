@@ -160,15 +160,38 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
+    // Diagnostics toggle & privacy-preserving report export
+    const btnToggleDiagnostics = document.getElementById('btn-toggle-diagnostics');
+    const btnExportDiagnostics = document.getElementById('btn-export-diagnostics');
+    const diagnosticsPanel = document.getElementById('wan-diagnostics-panel');
+    if (btnToggleDiagnostics && diagnosticsPanel) {
+        btnToggleDiagnostics.addEventListener('click', () => {
+            const visible = diagnosticsPanel.style.display === 'block';
+            diagnosticsPanel.style.display = visible ? 'none' : 'block';
+            btnToggleDiagnostics.textContent = visible ? 'Diagnostics' : 'Hide Diagnostics';
+            if (btnExportDiagnostics) btnExportDiagnostics.style.display = visible ? 'none' : 'inline-flex';
+            if (!visible && window.WanSwarm && window.WanSwarm.renderDiagnosticsPanel) {
+                window.WanSwarm.renderDiagnosticsPanel();
+            }
+        });
+    }
+    if (btnExportDiagnostics) {
+        btnExportDiagnostics.addEventListener('click', () => {
+            if (window.WanSwarm && window.WanSwarm.exportDiagnostics) window.WanSwarm.exportDiagnostics();
+        });
+    }
+
     // Detect mode from /api/mode
     let mode = 'signaling';
     let isLoopback = false;
+    let modeData = null;
     try {
         const res = await fetch('/api/mode', { cache: 'no-store' });
         if (res.ok) {
             const data = await res.json();
             mode = data.mode || 'lan';
             isLoopback = !!data.isLoopback;
+            modeData = data;
         } else {
             mode = 'signaling';
         }
@@ -193,6 +216,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (lanSection) lanSection.style.display = 'block';
         const wanSection = document.getElementById('wan-section');
         if (wanSection) wanSection.style.display = 'none';
+        const manualHint = document.getElementById('lan-manual-hint');
+        if (manualHint && modeData && modeData.activeIp) {
+            const candidates = Array.isArray(modeData.candidateIps) ? modeData.candidateIps : [modeData.activeIp];
+            manualHint.style.display = 'block';
+            const lanPort = modeData.port || 8443;
+            manualHint.textContent = 'Host unreachable? Open the join URL directly in this browser: '
+                + candidates.map((ip) => `https://${ip}:${lanPort}/`).join('  or  ')
+                + ' (works offline; accept the self-signed TLS warning).';
+        }
     } else {
         const lanSection = document.getElementById('lan-section');
         if (lanSection) lanSection.style.display = 'none';

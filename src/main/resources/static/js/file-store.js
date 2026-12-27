@@ -111,7 +111,7 @@
         });
     }
 
-    async function tryOpenSyncHandle(tempName, totalSize) {
+    async function tryOpenSyncHandle(tempName, totalSize, preserveExisting) {
         if (!isOpfsAvailable() || opfsWorkerDisabled) return null;
         const handleId = ++opfsHandleSeq;
         try {
@@ -119,7 +119,8 @@
                 type: 'open',
                 handleId,
                 name: tempName,
-                totalSize: typeof totalSize === 'number' ? totalSize : 0
+                totalSize: typeof totalSize === 'number' ? totalSize : 0,
+                preserveExisting: !!preserveExisting
             });
             return handleId;
         } catch (_) {
@@ -138,6 +139,9 @@
         const chunkSize = (options && options.chunkSize) || 65536;
         const totalSize = (options && typeof options.totalSize === 'number') ? options.totalSize : 0;
         const prefix = (options && options.prefix) || 'out';
+        const resumeName = (options && typeof options.resumeName === 'string'
+            && /^[A-Za-z0-9._-]+$/.test(options.resumeName)) ? options.resumeName : null;
+        const preserveExisting = !!(resumeName && options && options.preserveExisting);
 
         let mode = 'memory';
         let backend = 'memory'; // 'sync' | 'writable' | 'memory'
@@ -156,22 +160,25 @@
         if (isOpfsAvailable()) {
             try {
                 dirHandle = await getTmpDir();
-                tempName = makeTempName(prefix, 'tmp');
+                tempName = resumeName || makeTempName(prefix, 'tmp');
                 // Fast path: dedicated Worker with FileSystemSyncAccessHandle
-                syncHandleId = await tryOpenSyncHandle(tempName, totalSize);
+                syncHandleId = await tryOpenSyncHandle(tempName, totalSize, preserveExisting);
                 if (syncHandleId !== null) {
                     mode = 'opfs';
                     backend = 'sync';
                 } else {
                     // Fallback: single persistent FileSystemWritableFileStream (opened once, closed on finalize)
                     fileHandle = await dirHandle.getFileHandle(tempName, { create: true });
-                    writable = await fileHandle.createWritable({ keepExistingData: false });
+                    writable = await fileHandle.createWritable({ keepExistingData: preserveExisting });
                     mode = 'opfs';
                     backend = 'writable';
                 }
-                console.log(`[OmniDrop] Output store opened (mode=${mode}, backend=${backend}, totalSize=${totalSize}, chunkSize=${chunkSize}, file=${tempName})`);
+                console.log(`[OmniDrop] Output store opened (mode=${mode}, backend=${backend}, totalSize=${totalSize}, chunkSize=${chunkSize}, file=${tempName}, resumed=${preserveExisting})`);
             } catch (err) {
                 console.warn('[OmniDrop] OPFS output store unavailable, falling back to memory:', err);
+                if (totalSize > 128 * 1024 * 1024) {
+                    throw new Error('OPFS is unavailable and this file is too large for a safe in-memory buffer. Use Chrome/Edge/Firefox on HTTPS or localhost.');
+                }
                 if (syncHandleId !== null) {
                     try { await callOpfsWorker({ type: 'close', handleId: syncHandleId, remove: true }); } catch (__) {}
                     syncHandleId = null;
@@ -201,6 +208,9 @@
             },
             get backend() {
                 return backend;
+            },
+            get opfsName() {
+                return tempName;
             },
             writeChunk(index, buffer) {
                 if (cleaned) return Promise.resolve();
@@ -305,11 +315,37 @@
                         backend
                     });
                 }
-                if (actualSize > FULL_HASH_MAX_BYTES) {
-                    // Per-chunk SHA-256 already verified every chunk; skip extra full-buffer RAM copy on huge files.
-                    return expectedSha256.toLowerCase();
+                if (!file || typeof file.stream !== 'function' || !global.Sha256Stream) {
+                    throw new Error('Streaming SHA-256 unavailable; integrity cannot be verified.');
                 }
-                const digest = toHex(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+                // Stream the assembled file in bounded slices: O(1) RAM for any file size.
+                const hasher = new global.Sha256Stream();
+                const reader = file.stream().getReader();
+                const SLICE_BYTES = 1024 * 1024;
+                try {
+                    let pending = new Uint8Array(0);
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        let chunk = value;
+                        if (pending.length > 0) {
+                            const combined = new Uint8Array(pending.length + chunk.length);
+                            combined.set(pending);
+                            combined.set(chunk, pending.length);
+                            chunk = combined;
+                            pending = new Uint8Array(0);
+                        }
+                        for (let off = 0; off + SLICE_BYTES <= chunk.length; off += SLICE_BYTES) {
+                            hasher.update(chunk.subarray(off, off + SLICE_BYTES));
+                        }
+                        const rest = chunk.length % SLICE_BYTES;
+                        if (rest > 0) pending = chunk.subarray(chunk.length - rest);
+                    }
+                    if (pending.length > 0) hasher.update(pending);
+                } finally {
+                    reader.releaseLock();
+                }
+                const digest = hasher.hex();
                 if (digest !== expectedSha256.toLowerCase()) {
                     console.error('[OmniDrop] Full-file SHA-256 mismatch:', {
                         expected: expectedSha256.toLowerCase(),
@@ -369,6 +405,12 @@
         const slotSize = (options && options.slotSize) || (65536 + 16);
         const prefix = (options && options.prefix) || 'enc';
         const fallbackMaxEntries = (options && options.fallbackMaxEntries) || 256;
+        const resumeName = (options && typeof options.resumeName === 'string'
+            && /^[A-Za-z0-9._-]+$/.test(options.resumeName)) ? options.resumeName : null;
+        const preserveExisting = !!(resumeName && options && options.preserveExisting);
+        const cachedBitmap = (preserveExisting && options && options.cachedBitmap) ? options.cachedBitmap : null;
+        const totalChunks = (options && typeof options.totalChunks === 'number') ? options.totalChunks : 0;
+        const totalSize = (options && typeof options.totalSize === 'number') ? options.totalSize : 0;
 
         let mode = 'memory';
         let backend = 'memory'; // 'sync' | 'writable' | 'memory'
@@ -387,22 +429,31 @@
         if (isOpfsAvailable()) {
             try {
                 dirHandle = await getTmpDir();
-                tempName = makeTempName(prefix, 'enc');
-                syncHandleId = await tryOpenSyncHandle(tempName);
+                tempName = resumeName || makeTempName(prefix, 'enc');
+                syncHandleId = await tryOpenSyncHandle(tempName, preserveExisting ? totalChunks * slotSize : 0, preserveExisting);
                 if (syncHandleId !== null) {
                     mode = 'opfs';
                     backend = 'sync';
                 } else {
                     fileHandle = await dirHandle.getFileHandle(tempName, { create: true });
-                    writable = await fileHandle.createWritable({ keepExistingData: false });
+                    writable = await fileHandle.createWritable({ keepExistingData: preserveExisting });
                     mode = 'opfs';
                     backend = 'writable';
+                }
+                if (preserveExisting && global.TransferJournal && cachedBitmap) {
+                    const bits = global.TransferJournal.decodeBitmap(cachedBitmap, totalChunks);
+                    for (let i = 0; i < totalChunks; i++) {
+                        if (!bits[i]) continue;
+                        const start = i * (slotSize - 16);
+                        lengths.set(i, Math.min(slotSize, totalSize - start));
+                    }
                 }
             } catch (_) {
                 if (syncHandleId !== null) {
                     try { await callOpfsWorker({ type: 'close', handleId: syncHandleId, remove: true }); } catch (__) {}
                     syncHandleId = null;
                 }
+                lengths.clear();
                 await safeRemove(dirHandle, tempName);
                 dirHandle = null;
                 fileHandle = null;
@@ -432,6 +483,9 @@
         const cache = {
             get mode() {
                 return mode;
+            },
+            get opfsName() {
+                return tempName;
             },
             has(index) {
                 return lengths.has(index);
@@ -656,12 +710,59 @@
         revokeActiveObjectUrl();
     }
 
+    async function estimateStorage() {
+        if (typeof navigator === 'undefined' || !navigator.storage || !navigator.storage.estimate) {
+            return { available: null, quota: null, usage: null };
+        }
+        try {
+            const est = await navigator.storage.estimate();
+            return {
+                quota: est.quota ?? null,
+                usage: est.usage ?? null,
+                available: (est.quota != null && est.usage != null)
+                    ? Math.max(0, est.quota - est.usage) : null
+            };
+        } catch (_) {
+            return { available: null, quota: null, usage: null };
+        }
+    }
+
+    /** Lists persisted OPFS temp files for storage visibility and expiry cleanup. */
+    async function listTempFiles() {
+        if (!isOpfsAvailable()) return [];
+        try {
+            const dir = await getTmpDir();
+            const out = [];
+            for await (const [name, handle] of dir.entries()) {
+                if (handle.kind !== 'file') continue;
+                try {
+                    const file = await handle.getFile();
+                    out.push({ name, size: file.size, lastModified: file.lastModified });
+                } catch (_) {
+                    out.push({ name, size: null, lastModified: null });
+                }
+            }
+            return out;
+        } catch (_) {
+            return [];
+        }
+    }
+
+    async function removeTempFile(name) {
+        if (!isOpfsAvailable() || !/^[A-Za-z0-9._-]+$/.test(name || '')) return false;
+        try {
+            const dir = await getTmpDir();
+            await safeRemove(dir, name);
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    // Keep OPFS temporary files across reload so transfers can resume; explicit
+    // "Clear Temporary Copy", session stop, and expiry cleanup remove them.
     window.addEventListener('beforeunload', () => {
         revokeActiveObjectUrl();
-        for (const cleanup of Array.from(activeCleanups)) {
-            try { cleanup(); } catch (_) {}
-        }
-        activeCleanups.clear();
     });
 
     global.FileStore = {
@@ -670,6 +771,9 @@
         createEncryptedSlotCache,
         renderSaveActions,
         clearAllObjectUrls,
+        estimateStorage,
+        listTempFiles,
+        removeTempFile,
         FULL_HASH_MAX_BYTES
     };
 })(typeof window !== 'undefined' ? window : this);

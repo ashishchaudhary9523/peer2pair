@@ -30,7 +30,11 @@ self.onmessage = async (event) => {
             }
             const accessHandle = await fileHandle.createSyncAccessHandle();
             const initialSize = (typeof msg.totalSize === 'number' && msg.totalSize >= 0) ? msg.totalSize : 0;
-            accessHandle.truncate(initialSize);
+            if (msg.preserveExisting) {
+                if (accessHandle.getSize() > initialSize) accessHandle.truncate(initialSize);
+            } else {
+                accessHandle.truncate(initialSize);
+            }
             handles.set(handleId, { accessHandle, dirHandle, name: msg.name });
             self.postMessage({ id, ok: true });
             return;

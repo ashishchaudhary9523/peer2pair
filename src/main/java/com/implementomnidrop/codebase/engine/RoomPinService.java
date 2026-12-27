@@ -27,14 +27,30 @@ public class RoomPinService {
     @Value("${omnidrop.pin-rotation-seconds:15}")
     private int pinRotationSeconds;
 
+    @Value("${omnidrop.pin-ban-duration-seconds:300}")
+    private long pinBanDurationSeconds;
+
+    @Value("${omnidrop.seat-ttl-seconds:300}")
+    private long seatTtlSeconds;
+
     private final byte[] pinSecret = new byte[32];
     private final AtomicInteger activeSeats = new AtomicInteger(0);
     private final AtomicBoolean locked = new AtomicBoolean(false);
-    private final Map<String, Integer> ipFailures = new ConcurrentHashMap<>();
+    private final Map<String, FailureState> ipFailures = new ConcurrentHashMap<>();
     private final Map<String, SeatRecord> seatTokens = new ConcurrentHashMap<>();
     private final Sinks.Many<Long> seatStateChanges = Sinks.many().multicast().directBestEffort();
     private final AtomicLong seatChangeSeq = new AtomicLong(0);
     private final SecureRandom secureRandom = new SecureRandom();
+
+    private static final class FailureState {
+        final int count;
+        final long lastFailureMs;
+
+        FailureState(int count, long lastFailureMs) {
+            this.count = count;
+            this.lastFailureMs = lastFailureMs;
+        }
+    }
 
     public RoomPinService() {
         secureRandom.nextBytes(pinSecret);
@@ -48,6 +64,7 @@ public class RoomPinService {
         public long joinedAt;
         public final AtomicLong bytesTransferred = new AtomicLong(0);
         public final AtomicInteger chunksCompleted = new AtomicInteger(0);
+        public final java.util.Set<Integer> requestedChunks = java.util.concurrent.ConcurrentHashMap.newKeySet();
         public volatile String verifiedSha256;
         public volatile boolean completed;
     }
@@ -58,18 +75,37 @@ public class RoomPinService {
     }
 
     public boolean validatePin(String pin, String clientIp) {
+        if (pin == null || pin.isBlank()) return false;
         if (isIpBanned(clientIp)) return false;
         if (locked.get()) return false;
         if (activeSeats.get() >= maxSeats) return false;
 
-        String currentPin = generateCurrentPin();
-        if (currentPin.equals(pin)) {
+        long nowInterval = System.currentTimeMillis() / 1000 / pinRotationSeconds;
+        String currentPin = calculateTotp(nowInterval);
+        String previousPin = calculateTotp(nowInterval - 1);
+        if (constantTimeEquals(currentPin, pin) || constantTimeEquals(previousPin, pin)) {
             ipFailures.remove(clientIp);
             return true;
         } else {
-            ipFailures.merge(clientIp, 1, Integer::sum);
+            long now = System.currentTimeMillis();
+            ipFailures.compute(clientIp, (k, existing) -> {
+                if (existing == null || isExpired(existing, now)) {
+                    return new FailureState(1, now);
+                }
+                return new FailureState(existing.count + 1, now);
+            });
             return false;
         }
+    }
+
+    private boolean isExpired(FailureState state, long nowMs) {
+        return (nowMs - state.lastFailureMs) >= (pinBanDurationSeconds * 1000L);
+    }
+
+    private boolean constantTimeEquals(String a, String b) {
+        byte[] ba = a.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] bb = b.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return java.security.MessageDigest.isEqual(ba, bb);
     }
 
     public String createSeat(String clientIp, String userAgent, String sessionId) {
@@ -90,11 +126,61 @@ public class RoomPinService {
     }
 
     public SeatRecord getSeat(String token) {
-        return seatTokens.get(token);
+        if (token == null || token.isBlank()) return null;
+        SeatRecord seat = seatTokens.get(token);
+        if (seat == null) return null;
+        if (isSeatExpired(seat, System.currentTimeMillis())) {
+            if (seatTokens.remove(token, seat)) {
+                activeSeats.updateAndGet(v -> Math.max(0, v - 1));
+                notifySeatChanged();
+            }
+            return null;
+        }
+        return seat;
+    }
+
+    private boolean isSeatExpired(SeatRecord seat, long nowMs) {
+        long ttlMs = Math.max(1000L, seatTtlSeconds * 1000L);
+        return (nowMs - seat.joinedAt) >= ttlMs;
+    }
+
+    public void pruneExpiredSeats() {
+        long now = System.currentTimeMillis();
+        boolean removed = false;
+        for (Map.Entry<String, SeatRecord> entry : seatTokens.entrySet()) {
+            SeatRecord seat = entry.getValue();
+            if (isSeatExpired(seat, now) && seatTokens.remove(entry.getKey(), seat)) {
+                activeSeats.updateAndGet(v -> Math.max(0, v - 1));
+                removed = true;
+            }
+        }
+        if (removed) {
+            notifySeatChanged();
+        }
+    }
+
+    public boolean revokeSeatById(String seatId) {
+        if (seatId == null || seatId.isBlank()) return false;
+        for (Map.Entry<String, SeatRecord> entry : seatTokens.entrySet()) {
+            if (seatId.equals(entry.getValue().seatId)) {
+                if (seatTokens.remove(entry.getKey(), entry.getValue())) {
+                    activeSeats.updateAndGet(v -> Math.max(0, v - 1));
+                    notifySeatChanged();
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public boolean isIpBanned(String clientIp) {
-        return ipFailures.getOrDefault(clientIp, 0) >= maxPinFailures;
+        FailureState state = ipFailures.get(clientIp);
+        if (state == null) return false;
+        if (isExpired(state, System.currentTimeMillis())) {
+            ipFailures.remove(clientIp, state);
+            return false;
+        }
+        return state.count >= maxPinFailures;
     }
 
     public void setLocked(boolean lock) {
@@ -106,10 +192,12 @@ public class RoomPinService {
     }
 
     public int getActiveSeats() {
+        pruneExpiredSeats();
         return activeSeats.get();
     }
 
     public Map<String, SeatRecord> getAllSeats() {
+        pruneExpiredSeats();
         return seatTokens;
     }
 

@@ -1,8 +1,11 @@
+importScripts('sha256-stream.js');
+
 const SALT = 'omnidrop-v1-salt';
 const INFO = 'omnidrop-v1-aes256gcm';
 
 let cachedKey = null;
 let cachedBaseIV = null;
+let hashStream = null;
 
 self.onmessage = async (e) => {
     const { type, payload } = e.data || {};
@@ -60,6 +63,41 @@ self.onmessage = async (e) => {
             self.postMessage({
                 type: 'error',
                 payload: { index, requestId: requestId ?? null, message: formatError(err) }
+            });
+        }
+        return;
+    }
+
+    if (type === 'hash-init') {
+        hashStream = new self.Sha256Stream();
+        self.postMessage({ type: 'hash-ready', payload: { requestId: payload?.requestId ?? null } });
+        return;
+    }
+
+    if (type === 'hash-update') {
+        try {
+            if (!hashStream) throw new Error('Hash stream not initialized.');
+            hashStream.update(new Uint8Array(payload.bytes));
+            self.postMessage({ type: 'hash-progress', payload: { requestId: payload.requestId ?? null } });
+        } catch (err) {
+            self.postMessage({
+                type: 'error',
+                payload: { index: null, requestId: payload?.requestId ?? null, message: formatError(err) }
+            });
+        }
+        return;
+    }
+
+    if (type === 'hash-final') {
+        try {
+            if (!hashStream) throw new Error('Hash stream not initialized.');
+            const hash = hashStream.hex();
+            hashStream = null;
+            self.postMessage({ type: 'hash-result', payload: { hash, requestId: payload?.requestId ?? null } });
+        } catch (err) {
+            self.postMessage({
+                type: 'error',
+                payload: { index: null, requestId: payload?.requestId ?? null, message: formatError(err) }
             });
         }
     }

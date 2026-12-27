@@ -1,0 +1,120 @@
+/**
+ * Pure-JS harness runnable with JavaScriptCore (macOS) or Node.js (no browser required).
+ * Tests incremental SHA-256, connectivity diagnostics, and transfer intelligence helpers.
+ */
+var fs = typeof require === 'function' ? require('fs') : null;
+function loadJs(path) {
+    if (fs) {
+        (0, eval)(fs.readFileSync(path, 'utf8'));
+    } else if (typeof load === 'function') {
+        load(path);
+    } else {
+        throw new Error('No JS file loader available');
+    }
+}
+function assert(cond, msg) {
+    if (!cond) throw new Error('ASSERT FAILED: ' + msg);
+}
+function assertEq(actual, expected, msg) {
+    if (actual !== expected) throw new Error('ASSERT FAILED: ' + msg + ' (got ' + actual + ', expected ' + expected + ')');
+}
+
+loadJs('src/main/resources/static/js/sha256-stream.js');
+loadJs('src/main/resources/static/js/connectivity.js');
+loadJs('src/main/resources/static/js/transfer-intel.js');
+
+// 1. SHA-256 streaming vectors (including irregular slice boundaries)
+var vectors = {
+    0: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    1: 'e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6',
+    55: '2900465fcb533e05a158fd2b3be0e5e3b03740d83060aa3580e0d98a96bf2384',
+    56: '31454ff48ef36af2f08fd511bdc37d9d5855ac23e992e5ff5445cb6b7674a674',
+    64: '94eb5de4943613fd048dc93393ab06877405faa39c11f53e9386083339833e7e',
+    65: 'fc518669b6eb4b4dd91827ecacef86689c725bd5bab888fd3b26dbb196eec954',
+    100000: '9fa23337b39dbf9829b4b9a9d947bcac2e7cc4c5e94941330c733dbd4738718e',
+    1500000: '16065f6dcdd16c877db200ed9c35f56898537fab73c1c41cb4ed309c1ba0abe2'
+};
+for (var nStr in vectors) {
+    var n = parseInt(nStr, 10);
+    var data = new Uint8Array(n);
+    for (var i = 0; i < n; i++) data[i] = (i * 37 + 11) % 256;
+    var h = new Sha256Stream();
+    var off = 0, slice = 777;
+    while (off < n) {
+        var end = Math.min(n, off + slice);
+        h.update(data.subarray(off, end));
+        off = end;
+        slice = (slice * 7) % 1301 + 13;
+    }
+    assertEq(h.hex(), vectors[nStr], 'SHA-256 vector ' + n);
+}
+
+// 2. Connectivity explanations & candidate classification
+var C = globalThis.Connectivity;
+assert(C.explainFailure('NO_TURN_RELAY').indexOf('TURN') >= 0, 'NO_TURN_RELAY explanation');
+assert(C.explainFailure('ROOM_AUTH').indexOf('256-bit') >= 0, 'ROOM_AUTH requires 256-bit key');
+assertEq(C.classifyCandidate('candidate:1 1 udp 2122260223 192.168.0.2 51234 typ host'), 'host', 'host candidate');
+assertEq(C.classifyCandidate('candidate:2 1 udp 1686052607 203.0.113.5 51234 typ srflx'), 'srflx', 'srflx candidate');
+assertEq(C.classifyCandidate('candidate:3 1 udp 41819902 203.0.113.9 51234 typ relay'), 'relay', 'relay candidate');
+
+// 3. Measured ping RTT / loss / throughput
+var q = C.createQualityTracker();
+assertEq(q.snapshot().rttMs, null, 'no RTT before pong');
+q.observePingSent(1, 1000);
+q.observePingSent(2, 3000);
+q.observePingSent(3, 5000);
+assertEq(q.observePong(1, 1040), 40, 'first RTT 40ms');
+assertEq(q.observePong(2, 3090), 90, 'second RTT 90ms');
+assertEq(q.snapshot().samples, 2, 'two RTT samples');
+assertEq(q.snapshot().pingLossPct, 33.3, 'one of three pings missing');
+var t0 = Date.now();
+q.observeBytes(200000, t0);
+assertEq(q.observeBytes(200000, t0 + 2000), 200000, 'throughput over 2s');
+
+// 4. Diagnostic log redaction & report compilation
+var log = C.createDiagnosticLog(5);
+log.add('warn', 'signaling', 'Signaling closed', {
+    key: 'SECRET',
+    secretBase64: 'ABC',
+    token: 'BEARER',
+    sdp: 'v=0...',
+    code: 1006,
+    reason: 'timeout'
+});
+assertEq(JSON.stringify(log.list()).indexOf('SECRET'), -1, 'redacts key');
+assertEq(JSON.stringify(log.list()).indexOf('BEARER'), -1, 'redacts token');
+assert(log.list()[0].details.code === 1006, 'keeps safe numeric detail');
+var report = C.compileReport({
+    mode: 'signaling',
+    serverConfig: { stunConfigured: false, turnConfigured: false },
+    wsState: 'closed',
+    peers: [{ peerId: 'abcdef123456', role: 'receiver', pathType: 'Direct', rttMs: 42 }],
+    log: log.list()
+});
+assertEq(report.problems.length, 2, 'reports missing ICE + signaling closed');
+assertEq(report.peers[0].id, 'abcdef', 'short peer id only');
+assertEq(JSON.stringify(report).indexOf('SECRET'), -1, 'report has no secrets');
+
+// 5. Transfer Intelligence route decisions, backoff, ETA, proof
+var T = globalThis.TransferIntel;
+for (var a = 0; a < 10; a++) {
+    var delay = T.computeBackoffMs(a, 1000, 15000);
+    assert(delay >= 650 && delay <= 15000, 'backoff within bounds ' + delay);
+}
+assertEq(T.formatEta(1000, 0), '—', 'no ETA without speed');
+assertEq(T.formatEta(1000, 100), '10s', 'ETA seconds');
+var direct = { dc: { readyState: 'open' }, pathType: 'Direct', rttMs: 25, failureCount: 0 };
+var relayed = { dc: { readyState: 'open' }, pathType: 'Relayed', rttMs: 300, failureCount: 1 };
+assert(T.computePeerHealthScore(direct) > T.computePeerHealthScore(relayed), 'direct healthier than relayed');
+assertEq(T.recommendConcurrency([relayed], 16), 4, 'reduces concurrency on failures');
+assertEq(T.recommendConcurrency([direct], 16), 16, 'full concurrency on healthy direct');
+var decision = T.evaluateRouteDecision({
+    openPeers: [direct, relayed], turnConfigured: true, stunConfigured: true,
+    forwardingEnabled: true, chunksFromPeers: 7, concurrency: 8
+});
+assert(decision.routeLabel.indexOf('Hybrid') >= 0, 'hybrid route label');
+var proof = T.generateTransferProof({ fileName: 'a.bin', totalSize: 1234, fileSha256: 'a'.repeat(64), status: T.STATES.COMPLETED });
+assertEq(proof.verificationResult, 'VERIFIED', 'completed proof');
+assertEq(proof.fileSha256, 'a'.repeat(64), 'proof hash');
+
+print('ALL JS DIAGNOSTICS & INTELLIGENCE TESTS PASS');
