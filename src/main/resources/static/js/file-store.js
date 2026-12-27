@@ -247,10 +247,13 @@
                     return p;
                 }
 
-                if (backend === 'writable' && writable) {
+                if (backend === 'writable' && fileHandle) {
                     const copy = buffer instanceof Uint8Array ? buffer.slice() : buffer.slice(0);
                     const p = writeChain.then(async () => {
-                        if (cleaned || !writable) return;
+                        if (cleaned || !fileHandle) return;
+                        if (!writable) {
+                            writable = await fileHandle.createWritable({ keepExistingData: true });
+                        }
                         // Use atomic positioned write rather than separate seek()+write()
                         await writable.write({ type: 'write', position, data: copy });
                         recordWrittenChunk(index, byteLength);
@@ -262,6 +265,55 @@
                 memoryChunks[index] = buffer;
                 recordWrittenChunk(index, byteLength);
                 return Promise.resolve();
+            },
+            async verifyChunks(bitmap, expectedHashes) {
+                const verified = new Uint8Array(bitmap ? bitmap.length : 0);
+                if (!bitmap || !Array.isArray(expectedHashes)) return verified;
+                if (!global.crypto || !global.crypto.subtle) {
+                    throw new Error('Chunk integrity checks are unavailable in this browser.');
+                }
+                await writeChain;
+                let writableFile = null;
+                try {
+                    if (backend === 'writable' && fileHandle) {
+                        if (writable) {
+                            await writable.close();
+                            writable = null;
+                        }
+                        writableFile = await fileHandle.getFile();
+                    }
+                    for (let index = 0; index < bitmap.length; index++) {
+                        if (!bitmap[index]) continue;
+                        const expectedHash = expectedHashes[index];
+                        if (typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedHash)) continue;
+                        const position = index * chunkSize;
+                        const length = Math.min(chunkSize, totalSize - position);
+                        if (length <= 0) continue;
+
+                        let data;
+                        if (backend === 'sync' && syncHandleId !== null) {
+                            data = await callOpfsWorker({
+                                type: 'read',
+                                handleId: syncHandleId,
+                                position,
+                                length
+                            });
+                        } else if (writableFile) {
+                            data = await writableFile.slice(position, position + length).arrayBuffer();
+                        } else {
+                            continue;
+                        }
+
+                        if (data.byteLength !== length) continue;
+                        const digest = toHex(await global.crypto.subtle.digest('SHA-256', data));
+                        if (digest === expectedHash.toLowerCase()) verified[index] = 1;
+                    }
+                } finally {
+                    if (backend === 'writable' && fileHandle && !cleaned && !writable) {
+                        writable = await fileHandle.createWritable({ keepExistingData: true });
+                    }
+                }
+                return verified;
             },
             async finalize() {
                 if (cleaned) {
@@ -302,9 +354,11 @@
                 return new File(memoryChunks, fileName, { type: mimeType });
             },
             async verifyFullSha256(file, expectedSha256) {
-                if (!expectedSha256) return null;
+                if (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedSha256)) {
+                    throw new Error('The sender did not provide a valid full-file SHA-256; integrity cannot be verified.');
+                }
                 const actualSize = file ? file.size : -1;
-                if (totalSize > 0 && actualSize !== totalSize) {
+                if (actualSize !== totalSize) {
                     console.error('[OmniDrop] Full-file size mismatch before SHA-256:', {
                         expected: expectedSha256.toLowerCase(),
                         expectedSize: totalSize,
@@ -314,6 +368,7 @@
                         mode,
                         backend
                     });
+                    throw new Error('The received file is incomplete; missing or damaged chunks must be downloaded again.');
                 }
                 if (!file || typeof file.stream !== 'function' || !global.Sha256Stream) {
                     throw new Error('Streaming SHA-256 unavailable; integrity cannot be verified.');
@@ -383,6 +438,25 @@
                 if (dirHandle && tempName) {
                     await safeRemove(dirHandle, tempName);
                 }
+                dirHandle = null;
+                fileHandle = null;
+                tempName = null;
+            },
+            async suspend() {
+                if (cleaned) return;
+                await writeChain;
+                cleaned = true;
+                activeCleanups.delete(cleanupFn);
+                if (syncHandleId !== null) {
+                    const hid = syncHandleId;
+                    syncHandleId = null;
+                    await callOpfsWorker({ type: 'close', handleId: hid, remove: false });
+                }
+                if (writable) {
+                    await writable.close();
+                    writable = null;
+                }
+                memoryChunks.length = 0;
                 dirHandle = null;
                 fileHandle = null;
                 tempName = null;
@@ -615,6 +689,27 @@
                 if (dirHandle && tempName) {
                     await safeRemove(dirHandle, tempName);
                 }
+                dirHandle = null;
+                fileHandle = null;
+                tempName = null;
+            },
+            async suspend() {
+                if (cleaned) return;
+                await writeChain;
+                cleaned = true;
+                activeCleanups.delete(cleanupFn);
+                hotCache.clear();
+                lengths.clear();
+                if (syncHandleId !== null) {
+                    const hid = syncHandleId;
+                    syncHandleId = null;
+                    await callOpfsWorker({ type: 'close', handleId: hid, remove: false });
+                }
+                if (writable) {
+                    await writable.close();
+                    writable = null;
+                }
+                writableDirty = false;
                 dirHandle = null;
                 fileHandle = null;
                 tempName = null;

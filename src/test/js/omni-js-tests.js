@@ -97,10 +97,21 @@ assertEq(JSON.stringify(report).indexOf('SECRET'), -1, 'report has no secrets');
 
 // 5. Transfer Intelligence route decisions, backoff, ETA, proof
 var T = globalThis.TransferIntel;
+var expectedStates = ['QUEUED', 'CONNECTING', 'TRANSFERRING', 'PAUSED', 'RECONNECTING', 'VERIFYING', 'COMPLETED', 'FAILED', 'CANCELLED'];
+for (var stateIndex = 0; stateIndex < expectedStates.length; stateIndex++) {
+    var stateName = expectedStates[stateIndex];
+    assertEq(T.STATES[stateName], stateName, 'explicit transfer state ' + stateName);
+}
 for (var a = 0; a < 10; a++) {
     var delay = T.computeBackoffMs(a, 1000, 15000);
     assert(delay >= 650 && delay <= 15000, 'backoff within bounds ' + delay);
 }
+var originalRandom = Math.random;
+Math.random = function () { return 0; };
+assertEq(T.computeBackoffMs(0, 100, 1000), 65, 'first retry uses jittered base delay');
+assertEq(T.computeBackoffMs(1, 100, 1000), 130, 'second retry backs off exponentially');
+assertEq(T.computeBackoffMs(8, 100, 1000), 650, 'retry delay respects cap');
+Math.random = originalRandom;
 assertEq(T.formatEta(1000, 0), '—', 'no ETA without speed');
 assertEq(T.formatEta(1000, 100), '10s', 'ETA seconds');
 var direct = { dc: { readyState: 'open' }, pathType: 'Direct', rttMs: 25, failureCount: 0 };
@@ -117,4 +128,4 @@ var proof = T.generateTransferProof({ fileName: 'a.bin', totalSize: 1234, fileSh
 assertEq(proof.verificationResult, 'VERIFIED', 'completed proof');
 assertEq(proof.fileSha256, 'a'.repeat(64), 'proof hash');
 
-print('ALL JS DIAGNOSTICS & INTELLIGENCE TESTS PASS');
+console.log('ALL JS DIAGNOSTICS & INTELLIGENCE TESTS PASS');

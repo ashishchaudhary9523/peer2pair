@@ -74,6 +74,7 @@
     let pauseRequested = false;
     let activeTransferId = null;
     let journalSaveAt = 0;
+    let journalSaveFailed = false;
     let encHaveBits = null;
 
     function setTransferState(state) {
@@ -90,12 +91,15 @@
     }
 
     async function persistSwarmJournal(force) {
-        if (!activeTransferId || !activeManifest || !global.TransferJournal || currentRole !== 'receiver') return;
+        if (currentRole !== 'receiver') return false;
+        if (!activeTransferId || !activeManifest || !global.TransferJournal) {
+            journalSaveFailed = true;
+            return false;
+        }
         const now = Date.now();
-        if (!force && now - journalSaveAt < 1200) return;
-        journalSaveAt = now;
+        if (!force && now - journalSaveAt < 1200) return !journalSaveFailed;
         try {
-            await global.TransferJournal.saveTransfer({
+            const saved = await global.TransferJournal.saveTransfer({
                 transferId: activeTransferId,
                 mode: 'swarm',
                 fileName: activeManifest.fileName,
@@ -113,8 +117,17 @@
                 chunksFromPeers,
                 completedAt: transferState === STATES.COMPLETED ? now : undefined
             });
-        } catch (_) {
-            // Journal is best-effort; integrity always enforced by AES-GCM + SHA-256.
+            if (saved) {
+                journalSaveAt = now;
+                journalSaveFailed = false;
+                return true;
+            }
+            throw new Error('Browser storage did not save transfer progress.');
+        } catch (err) {
+            journalSaveFailed = true;
+            console.error('[OmniDrop] Transfer progress could not be saved:', err);
+            setReceiverStatus(`[${transferState}] Progress could not be saved; this transfer may not resume after reload.`);
+            return false;
         }
     }
 
@@ -227,6 +240,7 @@
     const inFlight = new Map(); // chunkIndex -> { peerId, sentAt, lastActivityAt, state: 'requested'|'decrypting'|'writing' }
     const badChunkPeers = new Map(); // chunkIndex -> Set<peerId>
     const chunkFailures = new Map(); // chunkIndex -> consecutive failure count
+    const chunkRetryAfter = new Map(); // chunkIndex -> next eligible request time
 
     // --- Crypto / Encoding Helpers ---
 
@@ -364,7 +378,14 @@
 
     function setReceiverStatus(text) {
         const el = document.getElementById('wan-receiver-status');
-        if (el) el.innerText = text;
+        if (el) {
+            const warning = text.includes('resume after reload') ? '' : journalSaveFailed
+                ? ' Progress could not be saved; this transfer may not resume after reload.'
+                : activeOutputStore && activeOutputStore.mode !== 'opfs'
+                    ? ' Temporary storage is in memory; this transfer cannot resume after reload.'
+                    : '';
+            el.innerText = text + warning;
+        }
     }
 
     function updateReceiverProgress(percent, statsText) {
@@ -533,23 +554,23 @@
 
     // --- Cleanup ---
 
-    async function cleanupStores() {
+    async function cleanupStores(preserveFiles) {
         if (activeOutputStore) {
             const s = activeOutputStore;
             activeOutputStore = null;
-            await s.cleanup();
+            await (preserveFiles ? s.suspend() : s.cleanup());
         }
         if (activeEncCache) {
             const c = activeEncCache;
             activeEncCache = null;
-            await c.cleanup();
+            await (preserveFiles ? c.suspend() : c.cleanup());
         }
         if (window.FileStore) {
             window.FileStore.clearAllObjectUrls();
         }
     }
 
-    async function stopSession(silent) {
+    async function stopSession(silent, preserveFiles) {
         cancelled = true;
         pauseRequested = false;
         setTransferState(STATES.CANCELLED);
@@ -577,6 +598,7 @@
         inFlight.clear();
         badChunkPeers.clear();
         chunkFailures.clear();
+        chunkRetryAfter.clear();
         senderEncCache.clear();
         senderEncryptInFlight.clear();
         if (ws) {
@@ -584,7 +606,12 @@
             ws = null;
         }
         terminateCryptoWorker();
-        await cleanupStores();
+        const stoppedTransferId = activeTransferId;
+        await cleanupStores(!!preserveFiles);
+        if (!preserveFiles && !silent && currentRole === 'receiver' && stoppedTransferId && global.TransferJournal) {
+            const deleted = await global.TransferJournal.deleteTransfer(stoppedTransferId);
+            if (!deleted) console.warn('[OmniDrop] Could not remove the cancelled transfer journal entry.');
+        }
 
         myPeerId = null;
         activeManifest = null;
@@ -775,9 +802,13 @@
             return;
         }
 
-        await stopSession(true);
+        if (currentRole === 'receiver' && activeManifest && activeTransferId) {
+            await persistSwarmJournal(true);
+        }
+        await stopSession(true, true);
         cancelled = false;
         pauseRequested = false;
+        setTransferState(STATES.QUEUED);
         setTransferState(STATES.CONNECTING);
         currentRole = 'receiver';
         activeCode = cleanCode.length === 6 ? `${cleanCode.slice(0, 3)}-${cleanCode.slice(3)}` : code.trim().toUpperCase();
@@ -785,7 +816,8 @@
         try {
             activeRoomHash = await computeRoomHash(activeSecret);
         } catch (err) {
-            setReceiverStatus(err.message || 'Invalid decryption key.');
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] The decryption key is invalid or could not be checked.`);
             return;
         }
         downloadStartedAt = Date.now();
@@ -819,6 +851,10 @@
             if (ws !== socket) return;
             reconnectAttempts = 0;
             logDiag('info', 'signaling', 'Signaling WebSocket connected');
+            if (role === 'receiver' && !activeManifest && transferState === STATES.RECONNECTING) {
+                setTransferState(STATES.CONNECTING);
+                setReceiverStatus(`[${transferState}] Reconnected; waiting for the sender.`);
+            }
             sendSignal({
                 type: 'join-room',
                 roomHash,
@@ -912,10 +948,13 @@
 
     function scheduleSignalingReconnect(roomHash, role, meta) {
         if (cancelled || !roomHash || reconnectTimer || reconnectAttempts >= 8) {
-            if (reconnectAttempts >= 8 && role === 'receiver' && !isSeeding) {
-                const msg = global.Connectivity.explainFailure('SIGNALING_EXHAUSTED');
+            if (reconnectAttempts >= 8 && role === 'receiver' && !isSeeding && !pauseRequested) {
+                transferFailed = true;
+                setTransferState(STATES.FAILED);
+                const msg = 'Could not reconnect to the transfer room after several attempts. Check your connection and retry.';
                 logDiag('error', 'signaling', msg);
-                setReceiverStatus(msg);
+                setReceiverStatus(`[${transferState}] ${msg}`);
+                persistSwarmJournal(true);
             }
             return;
         }
@@ -924,7 +963,10 @@
         if (role === 'sender') {
             setSenderStatus(`Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`);
         } else if (!isSeeding) {
-            setReceiverStatus(`Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`);
+            if (!pauseRequested && transferState !== STATES.VERIFYING) {
+                setTransferState(STATES.RECONNECTING);
+            }
+            setReceiverStatus(`[${transferState}] Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`);
         }
         reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
@@ -1168,6 +1210,10 @@
             if (peer.closed) return;
             peer.lastDataAt = Date.now();
             console.log(`[OmniDrop] Peer ${shortPeerId(peer.peerId)} DataChannel OPEN (role=${peer.role})`);
+            if (currentRole === 'receiver' && activeManifest && !pauseRequested
+                    && (transferState === STATES.CONNECTING || transferState === STATES.RECONNECTING)) {
+                setTransferState(STATES.TRANSFERRING);
+            }
             if (activeManifest) {
                 sendJson(peer, { type: 'manifest', manifest: activeManifest });
             }
@@ -1268,6 +1314,14 @@
                 inFlight.delete(idx);
             }
         }
+        const hasOpenPeer = Array.from(peers.values()).some(
+            (p) => p.dc && p.dc.readyState === 'open'
+        );
+        if (currentRole === 'receiver' && activeManifest && !hasOpenPeer
+                && !pauseRequested && !isSeeding && !isFinalizing) {
+            setTransferState(STATES.RECONNECTING);
+            setReceiverStatus(`[${transferState}] Waiting for a peer to reconnect. Verified chunks are preserved.`);
+        }
         renderPeerList();
         scheduleRequests();
     }
@@ -1359,12 +1413,21 @@
     }
 
     async function onReceiverManifest(manifest) {
+        if (currentRole === 'receiver' && activeManifest && activeOutputStore
+                && activeManifest.fileSha256 === manifest.fileSha256
+                && activeManifest.totalSize === manifest.totalSize
+                && activeManifest.totalChunks === manifest.totalChunks) {
+            broadcastJson({ type: 'bitfield', bitfield: encodeBitfield(haveBits) });
+            scheduleRequests();
+            return;
+        }
         activeManifest = manifest;
         isFinalizing = false;
         isSeeding = false;
         transferFailed = false;
         duplicatesIgnored = 0;
         chunkFailures.clear();
+        chunkRetryAfter.clear();
 
         const tag = String(manifest.fileSha256 || activeCode || '').slice(0, 24);
         activeTransferId = global.TransferJournal
@@ -1408,7 +1471,10 @@
                 totalChunks: manifest.totalChunks,
                 totalSize: manifest.totalSize
             });
-            if (canResume && activeOutputStore.mode !== 'opfs') {
+            if (canResume && activeOutputStore.mode === 'opfs') {
+                haveBits = await activeOutputStore.verifyChunks(haveBits, manifest.chunkHashes);
+                uniqueHaveCount = global.TransferJournal.countBitmap(haveBits);
+            } else {
                 haveBits = new Uint8Array(manifest.totalChunks);
                 uniqueHaveCount = 0;
                 encHaveBits = new Uint8Array(manifest.totalChunks);
@@ -1448,7 +1514,8 @@
             }
         } catch (err) {
             setTransferState(STATES.FAILED);
-            setReceiverStatus(`[${transferState}] Initialization failed: ` + (err.message || err));
+            setReceiverStatus(`[${transferState}] Could not start the transfer. Check browser storage and reconnect: ` + (err.message || err));
+            await persistSwarmJournal(true);
             const btnRetry = document.getElementById('btn-wan-retry');
             if (btnRetry) btnRetry.style.display = 'inline-flex';
         }
@@ -1618,6 +1685,7 @@
                 inFlight.delete(index);
             }
             chunkFailures.delete(index);
+            chunkRetryAfter.delete(index);
             bytesDownloaded += plainByteLength;
             if (overallQuality) overallQuality.observeBytes(plainByteLength);
 
@@ -1656,11 +1724,17 @@
 
             if (attempt >= MAX_CHUNK_FAILURES) {
                 transferFailed = true;
-                setReceiverStatus(`Transfer failed on chunk ${index} after ${attempt} attempts: ${reason}`);
+                setTransferState(STATES.FAILED);
+                setReceiverStatus(`[${transferState}] Could not receive chunk ${index} after ${attempt} tries. The data failed its integrity check or could not be stored. Retry to continue from verified chunks.`);
+                await persistSwarmJournal(true);
                 const btnRetry = document.getElementById('btn-wan-retry');
                 if (btnRetry) btnRetry.style.display = 'inline-flex';
                 return;
             }
+            const delay = global.TransferIntel
+                ? global.TransferIntel.computeBackoffMs(attempt - 1, 250, 8000)
+                : Math.min(8000, 250 * Math.pow(2, attempt - 1));
+            chunkRetryAfter.set(index, Date.now() + delay);
             scheduleRequests();
         }
     }
@@ -1703,6 +1777,7 @@
 
         for (let i = 0; i < totalChunks; i++) {
             if (haveBits[i] === 1 || inFlight.has(i)) continue;
+            if ((chunkRetryAfter.get(i) || 0) > Date.now()) continue;
             if (!peer.remoteBitfield || !peer.remoteBitfield[i]) continue;
             const bad = blacklist(i);
             if (bad && bad.has(peer.peerId) && openPeers.length > bad.size) continue;
@@ -1726,7 +1801,8 @@
     async function finalizeReceiverDownload() {
         if (isFinalizing || isSeeding || !activeManifest || !activeOutputStore) return;
         isFinalizing = true;
-        setReceiverStatus('Finalizing & verifying file integrity...');
+        setTransferState(STATES.VERIFYING);
+        setReceiverStatus(`[${transferState}] Checking the complete file before enabling Save...`);
 
         try {
             const finalFile = await activeOutputStore.finalize();
@@ -1742,6 +1818,8 @@
 
             isSeeding = true;
             isFinalizing = false;
+            setTransferState(STATES.COMPLETED);
+            await persistSwarmJournal(true);
             broadcastJson({ type: 'complete' });
             const btnCancel = document.getElementById('btn-wan-cancel');
             if (btnCancel) btnCancel.style.display = 'none';
@@ -1765,7 +1843,12 @@
                 mimeType: activeManifest.mimeType,
                 autoClick: true,
                 onClear: async () => {
+                    const transferId = activeTransferId;
                     await stopSession(true);
+                    if (transferId && global.TransferJournal
+                            && !(await global.TransferJournal.deleteTransfer(transferId))) {
+                        console.warn('[OmniDrop] Could not remove the cleared transfer journal entry.');
+                    }
                     setReceiverStatus('Temporary copy cleared and seeding stopped.');
                 }
             });
@@ -1775,7 +1858,9 @@
             isSeeding = false;
             transferFailed = true;
             console.error('[OmniDrop] Finalization/verification failed:', err);
-            setReceiverStatus('Verification failed: ' + (err.message || err));
+            setTransferState(STATES.FAILED);
+            setReceiverStatus(`[${transferState}] The complete file failed its integrity check. No Save action was enabled.`);
+            await persistSwarmJournal(true);
             const btnRetry = document.getElementById('btn-wan-retry');
             if (btnRetry) btnRetry.style.display = 'inline-flex';
         }
@@ -1887,6 +1972,21 @@
                 if (elapsed > HARD_REQUEST_TIMEOUT_MS || (elapsed > REQUEST_TIMEOUT_MS && peerIdleMs > REQUEST_TIMEOUT_MS)) {
                     console.warn(`[OmniDrop] Chunk ${idx} request timed out (elapsed=${elapsed}ms, peerIdle=${peerIdleMs}ms, peer=${shortPeerId(slot.peerId)}) — re-requesting`);
                     inFlight.delete(idx);
+                    const attempt = (chunkFailures.get(idx) || 0) + 1;
+                    chunkFailures.set(idx, attempt);
+                    if (attempt >= MAX_CHUNK_FAILURES) {
+                        transferFailed = true;
+                        setTransferState(STATES.FAILED);
+                        setReceiverStatus(`[${transferState}] Available peers did not send chunk ${idx} after ${attempt} tries. Reconnect and retry to continue from verified chunks.`);
+                        persistSwarmJournal(true);
+                        const btnRetry = document.getElementById('btn-wan-retry');
+                        if (btnRetry) btnRetry.style.display = 'inline-flex';
+                        return;
+                    }
+                    const delay = global.TransferIntel
+                        ? global.TransferIntel.computeBackoffMs(attempt - 1, 250, 8000)
+                        : Math.min(8000, 250 * Math.pow(2, attempt - 1));
+                    chunkRetryAfter.set(idx, now + delay);
                     shouldSchedule = true;
                 }
             }
@@ -1936,6 +2036,10 @@
     });
     window.addEventListener('offline', () => {
         logDiag('warn', 'network', global.Connectivity ? global.Connectivity.explainFailure('OFFLINE') : 'Network offline');
+        if (currentRole === 'receiver' && !cancelled && !isSeeding && !pauseRequested) {
+            setTransferState(STATES.RECONNECTING);
+            setReceiverStatus(`[${transferState}] Network is offline. Verified chunks are kept; reconnecting when online.`);
+        }
         renderDiagnosticsPanel();
     });
     window.addEventListener('beforeunload', () => {

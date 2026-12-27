@@ -28,6 +28,7 @@
     let requestedOnThisSeat = new Set();
     let currentManifest = null;
     let journalSaveAt = 0;
+    let journalSaveFailed = false;
 
     function readSecretFromHash() {
         const raw = (window.location.hash || '').replace(/^#/, '').trim();
@@ -47,7 +48,14 @@
     function setStatus(text, state) {
         if (state) setState(state);
         const statusEl = document.getElementById('lan-status');
-        if (statusEl) statusEl.innerText = `[${transferState}] ${text}`;
+        if (statusEl) {
+            const warning = text.includes('resume after reload') ? '' : journalSaveFailed
+                ? ' Progress could not be saved; this transfer may not resume after reload.'
+                : activeOutputStore && activeOutputStore.mode !== 'opfs'
+                    ? ' Temporary storage is in memory; this transfer cannot resume after reload.'
+                    : '';
+            statusEl.innerText = `[${transferState}] ${text}${warning}`;
+        }
     }
 
     function updatePauseUi() {
@@ -69,9 +77,12 @@
     }
 
     async function persistJournal(record) {
-        if (!global.TransferJournal || !activeTransferId || !currentManifest) return;
+        if (!global.TransferJournal || !activeTransferId || !currentManifest) {
+            journalSaveFailed = true;
+            return false;
+        }
         try {
-            await global.TransferJournal.saveTransfer({
+            const saved = await global.TransferJournal.saveTransfer({
                 ...record,
                 transferId: activeTransferId,
                 mode: 'lan',
@@ -86,8 +97,14 @@
                 completedChunks: uniqueHaveCount,
                 opfsName: activeOutputStore && activeOutputStore.opfsName ? activeOutputStore.opfsName : null
             });
-        } catch (_) {
-            // Journal is best-effort; transfer integrity is enforced by SHA-256.
+            if (!saved) throw new Error('Browser storage did not save transfer progress.');
+            journalSaveFailed = false;
+            return true;
+        } catch (err) {
+            journalSaveFailed = true;
+            console.error('[OmniDrop] Transfer progress could not be saved:', err);
+            setStatus('Progress could not be saved; this transfer may not resume after reload.');
+            return false;
         }
     }
 
@@ -275,11 +292,11 @@
         return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     }
 
-    async function clearActiveStore(deleteJournal) {
+    async function clearActiveStore(deleteJournal, preserveFile) {
         if (activeOutputStore) {
             const store = activeOutputStore;
             activeOutputStore = null;
-            await store.cleanup();
+            await (preserveFile ? store.suspend() : store.cleanup());
         }
         if (deleteJournal && activeTransferId && global.TransferJournal) {
             await global.TransferJournal.deleteTransfer(activeTransferId);
@@ -355,7 +372,10 @@
 
         pauseRequested = false;
         setState(STATES.CONNECTING);
-        await clearActiveStore(false);
+        if (activeOutputStore && activeTransferId && currentManifest) {
+            await scheduledJournalSave(true);
+        }
+        await clearActiveStore(false, true);
         activeDownloadStartedAt = Date.now();
 
         let worker = null;
@@ -404,12 +424,14 @@
                 preserveExisting: canResume
             });
             const storageLabel = activeOutputStore.mode === 'opfs' ? 'OPFS disk buffer' : 'in-memory Blob';
-            const resumedFrom = canResume && activeOutputStore.mode === 'opfs' ? uniqueHaveCount : 0;
-            if (resumedFrom < uniqueHaveCount) {
-                // OPFS disappeared; restart honestly from chunk 0.
+            if (canResume && activeOutputStore.mode === 'opfs') {
+                haveBits = await activeOutputStore.verifyChunks(haveBits, chunkHashes);
+                uniqueHaveCount = global.TransferJournal.countBitmap(haveBits);
+            } else {
                 haveBits = new Uint8Array(totalChunks);
                 uniqueHaveCount = 0;
             }
+            const resumedFrom = uniqueHaveCount;
             await persistJournal({});
 
             worker = new Worker('/js/crypto-worker.js');
@@ -558,7 +580,8 @@
                 }
             });
 
-            setStatus(`${hostVerifyMessage} (${storageLabel}): ${fileName}. If download did not start, tap "Save" below.`);
+            const resumeWarning = journalSaveFailed ? ' Progress may not resume after reload.' : '';
+            setStatus(`${hostVerifyMessage} (${storageLabel}): ${fileName}. If download did not start, tap "Save" below.${resumeWarning}`);
             updatePauseUi();
         } catch (err) {
             if (worker) worker.terminate();
