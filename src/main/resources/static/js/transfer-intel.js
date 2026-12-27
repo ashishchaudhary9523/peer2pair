@@ -142,23 +142,45 @@
 
     function evaluateRouteDecision(ctx) {
         const {
+            transport = 'webrtc',
             openPeers = [],
             turnConfigured = false,
             stunConfigured = false,
             forwardingEnabled = true,
             chunksFromPeers = 0,
             concurrency = 16,
-            storageCheck = null
+            storageCheck = null,
+            retryCount,
+            reconnectCount = 0,
+            fallbackReason,
+            measuredThroughputBytesPerSec
         } = ctx || {};
 
         const directCount = openPeers.filter((p) => p.pathType === 'Direct').length;
         const relayedCount = openPeers.filter((p) => p.pathType === 'Relayed').length;
+        const measuredRtts = openPeers
+            .map((peer) => peer.rttMs)
+            .filter((rtt) => typeof rtt === 'number' && Number.isFinite(rtt) && rtt >= 0);
+        const averageRttMs = measuredRtts.length
+            ? Math.round(measuredRtts.reduce((sum, rtt) => sum + rtt, 0) / measuredRtts.length)
+            : null;
+        const measuredThroughput = Number.isFinite(measuredThroughputBytesPerSec)
+            ? Math.max(0, measuredThroughputBytesPerSec)
+            : openPeers.reduce((sum, peer) => sum + (Number.isFinite(peer.bytesPerSec) ? Math.max(0, peer.bytesPerSec) : 0), 0);
+        const totalRetries = Number.isFinite(retryCount)
+            ? Math.max(0, retryCount)
+            : openPeers.reduce((sum, peer) => sum + (peer.failedRequestCount || 0) + (peer.timeoutCount || 0), 0);
+        const totalReconnects = Number.isFinite(reconnectCount) ? Math.max(0, reconnectCount) : 0;
+        const routeRetryCount = totalRetries + totalReconnects;
         const reasons = [];
 
         let routeLabel = 'Establishing WebRTC P2P';
-        if (openPeers.length === 0) {
+        if (transport === 'lan') {
+            routeLabel = 'LAN transfer';
+            reasons.push('The receiver is using the local-network transfer endpoint.');
+        } else if (openPeers.length === 0) {
             if (turnConfigured) {
-                reasons.push('Direct P2P will be attempted first; TURN relay is configured as fallback.');
+                reasons.push('Direct WebRTC will be attempted first; TURN relay is configured if direct connection fails.');
             } else if (stunConfigured) {
                 reasons.push('STUN is configured for NAT traversal, but no TURN relay is configured — restrictive firewalls may fail.');
             } else {
@@ -169,7 +191,7 @@
             reasons.push('All active connections are direct (no relay server carries file bytes).');
         } else if (relayedCount > 0 && directCount > 0) {
             routeLabel = `Hybrid Direct + TURN Relay (${directCount} direct, ${relayedCount} relayed)`;
-            reasons.push(`${relayedCount} peer(s) required TURN relay because direct NAT traversal did not succeed.`);
+            reasons.push(`${relayedCount} peer(s) use TURN because direct NAT traversal did not succeed for them.`);
         } else if (relayedCount > 0) {
             routeLabel = `TURN Relayed WebRTC (${relayedCount} peer${relayedCount > 1 ? 's' : ''})`;
             reasons.push('Using configured TURN relay — encrypted ciphertext traverses relay because direct P2P was blocked.');
@@ -177,73 +199,249 @@
             routeLabel = `WebRTC P2P (${openPeers.length} connected, inspecting path)`;
         }
 
-        if (openPeers.length >= 2) {
+        if (transport !== 'lan' && openPeers.length >= 2) {
             reasons.push(forwardingEnabled
                 ? `Swarm mode active (${chunksFromPeers} verified chunk(s) received from fellow peers).`
                 : 'Peer forwarding disabled by user (download-only mode).');
         }
 
-        reasons.push(`Dynamic in-flight window: ${concurrency} chunks/peer based on measured peer health.`);
+        if (transport !== 'lan') {
+            reasons.push(`Dynamic in-flight window: ${concurrency} chunks/peer based on measured peer health.`);
+        }
+        reasons.push(averageRttMs === null
+            ? 'Average peer RTT has not been measured yet.'
+            : `Average peer RTT: ${averageRttMs} ms.`);
+        reasons.push(measuredThroughput > 0
+            ? `Measured aggregate throughput: ${formatBytes(measuredThroughput)}/s.`
+            : 'Transfer throughput has not been measured yet.');
+        reasons.push(routeRetryCount > 0
+            ? `${routeRetryCount} retry, timeout, or reconnect event(s) observed.`
+            : 'No retries, timeouts, or reconnects observed.');
+        if (fallbackReason) {
+            reasons.push(`Fallback detail: ${fallbackReason}`);
+        } else if (transport !== 'lan' && relayedCount > 0 && directCount === 0) {
+            reasons.push('Fallback reason: direct WebRTC connectivity was unavailable for the connected peer(s).');
+        }
 
         if (storageCheck && !storageCheck.ok) {
             reasons.push(storageCheck.message);
+        }
+
+        const selectedFallbackReason = fallbackReason
+            || (relayedCount > 0
+                ? 'TURN relay was used because direct connectivity was unavailable for at least one peer.'
+                : openPeers.length === 0 && turnConfigured
+                    ? 'Direct WebRTC will be tried first, with TURN available if the connection fails.'
+                    : null);
+        if (selectedFallbackReason && !fallbackReason && !reasons.some((reason) => reason.startsWith('Fallback'))) {
+            reasons.push(`Fallback detail: ${selectedFallbackReason}`);
         }
 
         return {
             routeLabel,
             directCount,
             relayedCount,
-            reasons
+            averageRttMs,
+            measuredThroughputBytesPerSec: measuredThroughput,
+            retryCount: routeRetryCount,
+            reconnectCount: totalReconnects,
+            fallbackReason: selectedFallbackReason,
+            reasons,
+            explanation: `${routeLabel}. ${reasons.join(' ')}`
         };
     }
+
+    function formatBytes(bytes) {
+        if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+        return `${(bytes / Math.pow(1024, exponent)).toFixed(exponent ? 1 : 0)} ${units[exponent]}`;
+    }
+
+    function formatRouteExplanation(ctx) {
+        return evaluateRouteDecision(ctx).explanation;
+    }
+
+    const RECEIPT_DISCLAIMER = 'This receipt proves only that the received file bytes matched the sender-declared SHA-256 manifest. It does NOT prove legal identity, authorship, or who operated the sending device.';
 
     function generateTransferProof(params) {
         const {
             transferId,
+            sessionId,
             fileName,
             totalSize,
+            wireSizeBytes,
             fileSha256,
             verificationMode,
-            senderAlias,
-            receiverAlias,
-            status,
+            verificationPassed,
+            transport,
+            files,
+            routeSummary,
             chunksFromSender,
             chunksFromPeers,
             totalChunks,
+            retryCount,
+            reconnectCount,
+            resumedChunks,
             completedAt
         } = params || {};
-
+        if (verificationPassed !== true || !/^[a-f0-9]{64}$/i.test(fileSha256 || '')) return null;
+        const fileEntries = Array.isArray(files) && files.length
+            ? files
+            : [{ fileName: fileName || 'shared-file', relativePath: fileName || 'shared-file', sizeBytes: totalSize || 0, sha256: fileSha256 }];
+        if (fileEntries.some((entry) => !entry
+                || !/^[a-f0-9]{64}$/i.test(entry.sha256 || '')
+                || !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes < 0)) {
+            return null;
+        }
+        const timestampUtc = new Date(completedAt || Date.now()).toISOString();
+        const route = routeSummary || evaluateRouteDecision({ transport: transport || 'webrtc' });
         return {
-            receiptVersion: '1.0',
+            schemaVersion: '2.0',
             transferId: transferId || ((global.crypto && global.crypto.randomUUID) ? global.crypto.randomUUID() : String(Date.now())),
-            fileName: fileName || 'shared-file',
-            fileSizeBytes: typeof totalSize === 'number' ? totalSize : 0,
-            totalChunks: typeof totalChunks === 'number' ? totalChunks : 0,
-            fileSha256: fileSha256 || null,
-            verificationMode: verificationMode || 'per-chunk-aes256gcm-sha256',
-            verificationResult: status === STATES.COMPLETED ? 'VERIFIED' : 'INCOMPLETE',
-            status: status || STATES.COMPLETED,
-            senderAlias: senderAlias || 'sender',
-            receiverAlias: receiverAlias || 'receiver',
-            chunkSources: {
-                fromSender: chunksFromSender || 0,
-                fromPeers: chunksFromPeers || 0
+            sessionId: sessionId || transferId || null,
+            timestampUtc,
+            manifest: {
+                bundle: {
+                    fileName: fileName || `${fileEntries.length} files`,
+                    totalSizeBytes: Number.isSafeInteger(totalSize) ? totalSize : fileEntries.reduce((sum, entry) => sum + entry.sizeBytes, 0),
+                    wireSizeBytes: Number.isSafeInteger(wireSizeBytes) ? wireSizeBytes : totalSize,
+                    sha256: fileSha256.toLowerCase()
+                },
+                files: fileEntries.map((entry) => ({
+                    fileName: entry.fileName || 'shared-file',
+                    relativePath: entry.relativePath || entry.fileName || 'shared-file',
+                    sizeBytes: entry.sizeBytes,
+                    sha256: entry.sha256.toLowerCase()
+                }))
             },
-            completedAtIso: new Date(completedAt || Date.now()).toISOString(),
-            privacyNote: 'This receipt contains no IP addresses, encryption keys, or file contents. It proves the received bytes match the sender-declared hash; it does not prove human sender identity.'
+            transport: transport || 'webrtc',
+            routeSummary: {
+                label: route.routeLabel || route.label || 'Route not available',
+                explanation: route.explanation || route.summary || 'No route explanation was available.',
+                metrics: {
+                    averageRttMs: route.averageRttMs ?? null,
+                    measuredThroughputBytesPerSec: route.measuredThroughputBytesPerSec ?? null,
+                    retryCount: route.retryCount || 0,
+                    reconnectCount: route.reconnectCount || 0,
+                    directPeers: route.directCount || 0,
+                    relayedPeers: route.relayedCount || 0,
+                    fallbackReason: route.fallbackReason || null
+                }
+            },
+            verification: {
+                status: 'VERIFIED',
+                method: verificationMode || 'full-file-sha256',
+                declaredBundleSha256: fileSha256.toLowerCase(),
+                fileHashesVerified: true
+            },
+            chunkCounts: {
+                total: Number.isSafeInteger(totalChunks) ? totalChunks : 0,
+                fromSender: chunksFromSender || 0,
+                fromPeers: chunksFromPeers || 0,
+                resumed: Number.isSafeInteger(resumedChunks) ? resumedChunks : 0,
+                retries: Number.isFinite(retryCount) ? retryCount : (route.retryCount || 0),
+                reconnects: Number.isFinite(reconnectCount) ? reconnectCount : 0
+            },
+            scopeDisclaimer: RECEIPT_DISCLAIMER
         };
     }
 
-    function downloadTransferProof(receipt) {
-        const json = JSON.stringify(receipt, null, 2);
-        const blob = new Blob([json], { type: 'application/json' });
+    function isVerifiedReceipt(receipt) {
+        return !!(receipt && receipt.verification && receipt.verification.status === 'VERIFIED'
+            && /^[a-f0-9]{64}$/i.test(receipt.manifest && receipt.manifest.bundle && receipt.manifest.bundle.sha256 || '')
+            && Array.isArray(receipt.manifest.files)
+            && receipt.manifest.files.every((entry) => entry
+                && /^[a-f0-9]{64}$/i.test(entry.sha256 || '')
+                && Number.isSafeInteger(entry.sizeBytes) && entry.sizeBytes >= 0)
+            && receipt.verification.fileHashesVerified === true
+            && receipt.scopeDisclaimer === RECEIPT_DISCLAIMER);
+    }
+
+    function formatTransferReceipt(receipt) {
+        if (!isVerifiedReceipt(receipt)) return '';
+        const lines = [
+            'OmniDrop verified delivery receipt',
+            `Transfer ID: ${receipt.transferId}`,
+            `Session ID: ${receipt.sessionId || 'not available'}`,
+            `Timestamp (UTC): ${receipt.timestampUtc}`,
+            `Verification: ${receipt.verification.status} (${receipt.verification.method})`,
+            `Transport: ${receipt.transport}`,
+            `Route: ${receipt.routeSummary.label}`,
+            `Route details: ${receipt.routeSummary.explanation}`,
+            `Bundle: ${receipt.manifest.bundle.fileName} • ${receipt.manifest.bundle.totalSizeBytes} original bytes / ${receipt.manifest.bundle.wireSizeBytes} transferred bytes • SHA-256 ${receipt.manifest.bundle.sha256}`,
+            'Files:'
+        ];
+        for (const entry of receipt.manifest.files) {
+            lines.push(`  - ${entry.fileName} • ${entry.relativePath} • ${entry.sizeBytes} bytes • SHA-256 ${entry.sha256}`);
+        }
+        lines.push(
+            `Chunks: ${receipt.chunkCounts.total} total; ${receipt.chunkCounts.fromSender} from sender; ${receipt.chunkCounts.fromPeers} from peers; ${receipt.chunkCounts.resumed} resumed; ${receipt.chunkCounts.retries} retries; ${receipt.chunkCounts.reconnects} reconnects`,
+            '',
+            'Scope disclaimer:',
+            receipt.scopeDisclaimer
+        );
+        return lines.join('\n');
+    }
+
+    function downloadReceiptFile(receipt, format) {
+        if (!isVerifiedReceipt(receipt)) return false;
+        const baseName = (receipt.manifest.bundle.fileName || 'transfer')
+            .replace(/[^a-zA-Z0-9._-]/g, '_');
+        const isJson = format === 'json';
+        const content = isJson ? JSON.stringify(receipt, null, 2) : formatTransferReceipt(receipt);
+        const blob = new Blob([content], { type: isJson ? 'application/json' : 'text/plain;charset=utf-8' });
         const url = URL.createObjectURL(blob);
-        const safeBase = (receipt.fileName || 'transfer').replace(/[^a-zA-Z0-9._-]/g, '_');
         const link = document.createElement('a');
         link.href = url;
-        link.download = `${safeBase}.omnidrop-proof.json`;
+        link.download = `${baseName}.omnidrop-receipt.${isJson ? 'json' : 'txt'}`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return true;
+    }
+
+    function printTransferReceipt(receipt) {
+        if (!isVerifiedReceipt(receipt) || typeof global.open !== 'function') return false;
+        const printWindow = global.open('', '_blank');
+        if (!printWindow) return false;
+        const escaped = formatTransferReceipt(receipt).replace(/[&<>"]/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'
+        }[char]));
+        printWindow.document.write(`<!doctype html><html><head><title>OmniDrop verified receipt</title><style>body{font:14px/1.5 monospace;padding:24px;white-space:pre-wrap;}</style></head><body>${escaped}</body></html>`);
+        printWindow.document.close();
+        printWindow.focus();
+        setTimeout(() => printWindow.print(), 250);
+        return true;
+    }
+
+    function renderReceiptActions(receipt, container, containerId) {
+        if (!isVerifiedReceipt(receipt) || !container) return false;
+        const old = containerId && document.getElementById(containerId);
+        if (old) old.remove();
+        const actions = document.createElement('div');
+        if (containerId) actions.id = containerId;
+        actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:12px 0;';
+        const addButton = (label, action) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn btn-secondary';
+            button.textContent = label;
+            button.addEventListener('click', action);
+            actions.appendChild(button);
+        };
+        addButton('Download Receipt (JSON)', () => downloadReceiptFile(receipt, 'json'));
+        addButton('Download Receipt (Text)', () => downloadReceiptFile(receipt, 'text'));
+        addButton('Print Receipt', () => {
+            if (!printTransferReceipt(receipt)) {
+                downloadReceiptFile(receipt, 'text');
+            }
+        });
+        container.appendChild(actions);
+        return true;
+    }
+
+    function downloadTransferProof(receipt) {
+        return downloadReceiptFile(receipt, 'json');
     }
 
     global.TransferIntel = {
@@ -257,7 +455,12 @@
         shouldForwardChunks,
         matchesChunkHash,
         evaluateRouteDecision,
+        formatRouteExplanation,
         generateTransferProof,
-        downloadTransferProof
+        downloadTransferProof,
+        formatTransferReceipt,
+        renderReceiptActions,
+        isVerifiedReceipt,
+        RECEIPT_DISCLAIMER
     };
 })(typeof window !== 'undefined' ? window : this);

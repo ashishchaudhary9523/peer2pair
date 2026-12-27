@@ -64,6 +64,9 @@
     let statsTimer = null;
     let reconnectTimer = null;
     let reconnectAttempts = 0;
+    let totalReconnects = 0;
+    let transferRetryCount = 0;
+    let resumedChunkCount = 0;
     let pingTimer = null;
     let serverDiagnostics = null;
     const STATES = (global.TransferIntel && global.TransferIntel.STATES) || {
@@ -204,6 +207,14 @@
             forwardingEnabled,
             chunksFromPeers,
             concurrency: global.TransferIntel.recommendConcurrency(connectedPeers, MAX_IN_FLIGHT_PER_PEER),
+            retryCount: transferRetryCount,
+            reconnectCount: totalReconnects,
+            fallbackReason: totalReconnects
+                ? `Signaling reconnect was attempted ${totalReconnects} time(s) during this transfer.`
+                : null,
+            measuredThroughputBytesPerSec: overallQuality && overallQuality.snapshot().bytesPerSec > 0
+                ? overallQuality.snapshot().bytesPerSec
+                : null,
             storageCheck: null
         }) : null;
         return global.Connectivity.compileReport({
@@ -228,10 +239,9 @@
             return;
         }
         const lines = [
-            `Route: ${report.routeDecision ? report.routeDecision.routeLabel : '—'}`,
+            `Route: ${report.routeDecision ? report.routeDecision.explanation : '—'}`,
             `Signaling: ${report.signaling.state} • STUN: ${report.serverConfig.stunConfigured ? 'configured' : 'none'} • TURN: ${report.serverConfig.turnEphemeral ? 'ephemeral' : (report.serverConfig.turnConfigured ? 'configured' : 'none')}`,
             `Measured speed: ${report.measuredQuality && report.measuredQuality.bytesPerSec ? global.WanSwarm.formatBytes(report.measuredQuality.bytesPerSec) + '/s' : '—'}`,
-            ...(report.routeDecision ? report.routeDecision.reasons : []),
             '',
             'Peers (measured RTT / throughput / errors / timeouts):'
         ];
@@ -624,6 +634,9 @@
             pingTimer = null;
         }
         reconnectAttempts = 0;
+        totalReconnects = 0;
+        transferRetryCount = 0;
+        resumedChunkCount = 0;
         for (const peer of peers.values()) {
             closePeer(peer);
         }
@@ -708,6 +721,7 @@
         const originalSize = files.reduce((total, file) => total + file.size, 0);
 
         for (const file of files) {
+            const fileSha256 = await hashBlobSha256(file);
             let payload = file;
             let compression = null;
             if (compressionEnabled && global.TransferQueue.isCompressionEligible(file.name, file.type)) {
@@ -738,6 +752,7 @@
                 offset,
                 size: payload.size,
                 originalSize: file.size,
+                fileSha256,
                 compression
             };
             entries.push(entry);
@@ -751,6 +766,24 @@
             originalSize,
             compressionNotes
         };
+    }
+
+    async function hashBlobSha256(blob) {
+        if (!window.Sha256Stream || !blob || typeof blob.stream !== 'function') {
+            throw new Error('Streaming SHA-256 is unavailable; file integrity cannot be prepared.');
+        }
+        const hasher = new window.Sha256Stream();
+        const reader = blob.stream().getReader();
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                hasher.update(value);
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        return hasher.hex();
     }
 
     async function startSenderFlow(fileSelection, compressionEnabled) {
@@ -1094,6 +1127,7 @@
         }
         const delay = Math.min(15000, 750 * Math.pow(2, reconnectAttempts)) + Math.floor(Math.random() * 400);
         reconnectAttempts++;
+        totalReconnects++;
         if (role === 'sender') {
             setSenderStatus(`Signaling disconnected. Reconnecting in ${Math.ceil(delay / 1000)}s...`);
         } else if (!isSeeding) {
@@ -1587,6 +1621,7 @@
                     && Number.isSafeInteger(entry.offset) && entry.offset === expectedOffset
                     && Number.isSafeInteger(entry.size) && entry.size >= 0
                     && Number.isSafeInteger(entry.originalSize) && entry.originalSize >= 0
+                    && /^[a-f0-9]{64}$/i.test(entry.fileSha256 || '')
                     && (entry.compression === null || entry.compression === 'gzip')
                     && (entry.compression !== null || entry.size === entry.originalSize);
                 if (!valid) return false;
@@ -1625,6 +1660,7 @@
         isFinalizing = false;
         isSeeding = false;
         transferFailed = false;
+        transferRetryCount = 0;
         duplicatesIgnored = 0;
         chunkFailures.clear();
         chunkRetryAfter.clear();
@@ -1679,6 +1715,7 @@
                 uniqueHaveCount = 0;
                 encHaveBits = new Uint8Array(manifest.totalChunks);
             }
+            resumedChunkCount = uniqueHaveCount;
             setTransferState(uniqueHaveCount >= manifest.totalChunks ? STATES.VERIFYING : STATES.TRANSFERRING);
             await persistSwarmJournal(true);
 
@@ -1948,6 +1985,7 @@
                 if (btnRetry) btnRetry.style.display = 'inline-flex';
                 return;
             }
+            transferRetryCount++;
             const delay = global.TransferIntel
                 ? global.TransferIntel.computeBackoffMs(attempt - 1, 250, 8000)
                 : Math.min(8000, 250 * Math.pow(2, attempt - 1));
@@ -2025,8 +2063,36 @@
                 mode: activeOutputStore.mode,
                 backend: activeOutputStore.backend
             });
-            await activeOutputStore.verifyFullSha256(finalFile, activeManifest.fileSha256);
+            const verifiedBundleSha256 = await activeOutputStore.verifyFullSha256(finalFile, activeManifest.fileSha256);
             const receivedFiles = await buildReceivedFiles(finalFile, activeManifest);
+            const diagnostics = getDiagnosticsReport();
+            const routeSummary = diagnostics && diagnostics.routeDecision;
+            const receipt = global.TransferIntel.generateTransferProof({
+                transferId: activeTransferId,
+                sessionId: activeCode,
+                fileName: activeManifest.fileName,
+                totalSize: receivedFiles.reduce((sum, entry) => sum + entry.file.size, 0),
+                wireSizeBytes: activeManifest.totalSize,
+                fileSha256: verifiedBundleSha256,
+                verificationMode: 'bundle-and-file-sha256',
+                verificationPassed: true,
+                transport: 'webrtc-swarm',
+                files: receivedFiles.map((entry) => ({
+                    fileName: entry.fileName,
+                    relativePath: entry.label,
+                    sizeBytes: entry.file.size,
+                    sha256: entry.sha256
+                })),
+                routeSummary,
+                chunksFromSender,
+                chunksFromPeers,
+                totalChunks: activeManifest.totalChunks,
+                retryCount: transferRetryCount,
+                reconnectCount: totalReconnects,
+                resumedChunks: resumedChunkCount,
+                completedAt: Date.now()
+            });
+            if (!receipt) throw new Error('A verified delivery receipt could not be generated from the transfer manifest.');
 
             isSeeding = true;
             isFinalizing = false;
@@ -2065,6 +2131,7 @@
                     setReceiverStatus('Temporary copy cleared and seeding stopped.');
                 }
             });
+            global.TransferIntel.renderReceiptActions(receipt, slot, 'wan-receipt-actions');
             renderPeerList();
         } catch (err) {
             isFinalizing = false;
@@ -2090,6 +2157,7 @@
                 offset: 0,
                 size: manifest.totalSize,
                 originalSize: manifest.totalSize,
+                fileSha256: manifest.fileSha256,
                 compression: null
             }];
         const received = [];
@@ -2121,11 +2189,17 @@
             if (blob.size !== entry.originalSize) {
                 throw new Error(`The reconstructed ${entry.fileName} has the wrong size; no files were made available to save.`);
             }
+            const actualSha256 = await hashBlobSha256(blob);
+            if (!/^[a-f0-9]{64}$/i.test(entry.fileSha256 || '')
+                    || actualSha256 !== entry.fileSha256.toLowerCase()) {
+                throw new Error(`The reconstructed ${entry.fileName} failed its SHA-256 check; no files were made available to save.`);
+            }
             received.push({
                 file: new File([blob], entry.fileName, { type: entry.mimeType || 'application/octet-stream' }),
                 fileName: entry.fileName,
                 mimeType: entry.mimeType || 'application/octet-stream',
-                label: entry.relativePath || entry.fileName
+                label: entry.relativePath || entry.fileName,
+                sha256: actualSha256
             });
         }
         return received;
@@ -2240,6 +2314,7 @@
                     if (p) p.timeoutCount = (p.timeoutCount || 0) + 1;
                     const attempt = (chunkFailures.get(idx) || 0) + 1;
                     chunkFailures.set(idx, attempt);
+                    transferRetryCount++;
                     if (attempt >= MAX_CHUNK_FAILURES) {
                         transferFailed = true;
                         setTransferState(STATES.FAILED);

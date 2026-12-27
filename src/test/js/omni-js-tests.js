@@ -69,8 +69,8 @@ assertEq(q.observePong(2, 3090), 90, 'second RTT 90ms');
 assertEq(q.snapshot().samples, 2, 'two RTT samples');
 assertEq(q.snapshot().pingLossPct, 33.3, 'one of three pings missing');
 var t0 = Date.now();
-q.observeBytes(200000, t0);
-assertEq(q.observeBytes(200000, t0 + 2000), 200000, 'throughput over 2s');
+q.observeBytes(200000, t0 - 10);
+assertEq(q.observeBytes(200000, t0 + 1990), 200000, 'throughput over 2s');
 
 // 4. Diagnostic log redaction & report compilation
 var log = C.createDiagnosticLog(5);
@@ -156,12 +156,69 @@ checkedChunk[0] ^= 0xff;
 assertEq(T.matchesChunkHash(checkedChunk, checkedHash), false, 'manifest chunk hash rejects poisoned chunk');
 var decision = T.evaluateRouteDecision({
     openPeers: [direct, relayed], turnConfigured: true, stunConfigured: true,
-    forwardingEnabled: true, chunksFromPeers: 7, concurrency: 8
+    forwardingEnabled: true, chunksFromPeers: 7, concurrency: 8,
+    measuredThroughputBytesPerSec: 2 * 1024 * 1024,
+    retryCount: 3,
+    fallbackReason: 'Signaling reconnected twice.'
 });
 assert(decision.routeLabel.indexOf('Hybrid') >= 0, 'hybrid route label');
-var proof = T.generateTransferProof({ fileName: 'a.bin', totalSize: 1234, fileSha256: 'a'.repeat(64), status: T.STATES.COMPLETED });
-assertEq(proof.verificationResult, 'VERIFIED', 'completed proof');
-assertEq(proof.fileSha256, 'a'.repeat(64), 'proof hash');
+assertEq(decision.averageRttMs, 163, 'route explanation uses measured average RTT');
+assertEq(decision.retryCount, 3, 'route explanation includes measured retry count');
+var routeExplanation = T.formatRouteExplanation({
+    transport: 'webrtc',
+    openPeers: [direct, relayed],
+    retryCount: 3,
+    measuredThroughputBytesPerSec: 2 * 1024 * 1024,
+    fallbackReason: 'Signaling reconnected twice.'
+});
+assert(routeExplanation.indexOf('Hybrid Direct + TURN Relay') >= 0, 'route formatter identifies direct and relay mix');
+assert(routeExplanation.indexOf('163 ms') >= 0, 'route formatter includes average RTT');
+assert(routeExplanation.indexOf('2.0 MB/s') >= 0, 'route formatter includes measured throughput');
+assert(routeExplanation.indexOf('3 retry') >= 0, 'route formatter includes retry count');
+assert(routeExplanation.indexOf('Signaling reconnected twice.') >= 0, 'route formatter includes fallback reason');
+var lanExplanation = T.formatRouteExplanation({
+    transport: 'lan',
+    retryCount: 1,
+    measuredThroughputBytesPerSec: 4096
+});
+assert(lanExplanation.indexOf('LAN transfer') === 0, 'route formatter distinguishes LAN delivery');
+assert(lanExplanation.indexOf('1 retry') >= 0, 'LAN explanation includes retry count');
+assertEq(T.generateTransferProof({
+    fileName: 'a.bin', totalSize: 1234, fileSha256: 'a'.repeat(64), status: T.STATES.COMPLETED
+}), null, 'receipt is blocked without a successful verification gate');
+var proof = T.generateTransferProof({
+    transferId: 'transfer-1',
+    sessionId: 'session-1',
+    fileName: 'bundle',
+    totalSize: 1234,
+    wireSizeBytes: 1200,
+    fileSha256: 'a'.repeat(64),
+    verificationMode: 'bundle-and-file-sha256',
+    verificationPassed: true,
+    transport: 'webrtc-swarm',
+    files: [{ fileName: 'a.bin', relativePath: 'folder/a.bin', sizeBytes: 1234, sha256: 'b'.repeat(64) }],
+    routeSummary: decision,
+    chunksFromSender: 2,
+    chunksFromPeers: 1,
+    totalChunks: 3,
+    retryCount: 3,
+    resumedChunks: 0,
+    completedAt: Date.UTC(2026, 0, 2)
+});
+assert(T.isVerifiedReceipt(proof), 'verified receipt passes schema gate');
+assertEq(proof.schemaVersion, '2.0', 'receipt schema version');
+assertEq(proof.timestampUtc, '2026-01-02T00:00:00.000Z', 'receipt timestamp is UTC');
+assertEq(proof.transferId, 'transfer-1', 'receipt transfer ID');
+assertEq(proof.sessionId, 'session-1', 'receipt session ID');
+assertEq(proof.manifest.files[0].relativePath, 'folder/a.bin', 'receipt preserves relative file path');
+assertEq(proof.manifest.files[0].sha256, 'b'.repeat(64), 'receipt includes per-file SHA-256');
+assertEq(proof.manifest.bundle.sha256, 'a'.repeat(64), 'receipt includes bundle SHA-256');
+assertEq(proof.chunkCounts.retries, 3, 'receipt includes retries');
+assert(proof.scopeDisclaimer.indexOf('legal identity, authorship, or who operated the sending device') >= 0, 'receipt includes explicit scope disclaimer');
+assert(T.formatTransferReceipt(proof).indexOf(proof.scopeDisclaimer) >= 0, 'text receipt includes the same disclaimer');
+assertEq(T.generateTransferProof({
+    fileName: 'a.bin', totalSize: 1234, fileSha256: 'a'.repeat(64), verificationPassed: false
+}), null, 'receipt is blocked when integrity verification fails');
 
 // 6. File queue, duplicate handling, compression eligibility, and storage expiry planning
 var queued = Q.addBatch([], [{ name: 'one.txt', size: 10 }, { name: 'two.txt', size: 20 }], 'warn').queue;

@@ -29,6 +29,7 @@
     let currentManifest = null;
     let journalSaveAt = 0;
     let journalSaveFailed = false;
+    let chunkRetryCount = 0;
 
     function readSecretFromHash() {
         const raw = (window.location.hash || '').replace(/^#/, '').trim();
@@ -276,6 +277,7 @@
             } catch (err) {
                 lastErr = err;
                 if (attempt < MAX_RETRIES) {
+                    chunkRetryCount++;
                     const delay = global.TransferIntel
                         ? global.TransferIntel.computeBackoffMs(attempt, 250, 2000)
                         : 250 * (attempt + 1);
@@ -371,6 +373,7 @@
         if (progressContainer) progressContainer.style.display = 'block';
 
         pauseRequested = false;
+        chunkRetryCount = 0;
         setState(STATES.CONNECTING);
         if (activeOutputStore && activeTransferId && currentManifest) {
             await scheduledJournalSave(true);
@@ -537,6 +540,37 @@
             setStatus('Finalizing file & verifying checksum...');
             const finalFile = await activeOutputStore.finalize();
             const verifiedSha256 = await activeOutputStore.verifyFullSha256(finalFile, manifest.fileSha256);
+            const elapsedSec = Math.max(0.1, (Date.now() - activeDownloadStartedAt) / 1000);
+            const routeSummary = global.TransferIntel.evaluateRouteDecision({
+                transport: 'lan',
+                retryCount: chunkRetryCount,
+                measuredThroughputBytesPerSec: totalSize / elapsedSec
+            });
+            const receipt = global.TransferIntel.generateTransferProof({
+                transferId: activeTransferId,
+                sessionId: joinedSessionId,
+                fileName,
+                totalSize,
+                wireSizeBytes: totalSize,
+                fileSha256: verifiedSha256,
+                verificationMode: 'full-file-sha256',
+                verificationPassed: true,
+                transport: 'lan',
+                files: [{
+                    fileName,
+                    relativePath: fileName,
+                    sizeBytes: totalSize,
+                    sha256: verifiedSha256
+                }],
+                routeSummary,
+                chunksFromSender: requestedOnThisSeat.size,
+                chunksFromPeers: 0,
+                totalChunks,
+                retryCount: chunkRetryCount,
+                resumedChunks: resumedFrom,
+                completedAt: Date.now()
+            });
+            if (!receipt) throw new Error('A verified delivery receipt could not be generated from the transfer manifest.');
 
             let hostVerifyMessage = 'Host dashboard confirmation skipped';
             if (requestedOnThisSeat.size === totalChunks) {
@@ -579,9 +613,10 @@
                     updatePauseUi();
                 }
             });
+            global.TransferIntel.renderReceiptActions(receipt, container, 'lan-receipt-actions');
 
             const resumeWarning = journalSaveFailed ? ' Progress may not resume after reload.' : '';
-            setStatus(`${hostVerifyMessage} (${storageLabel}): ${fileName}. If download did not start, tap "Save" below.${resumeWarning}`);
+            setStatus(`${hostVerifyMessage} (${storageLabel}): ${fileName}. ${routeSummary.explanation} If download did not start, tap "Save" below.${resumeWarning}`);
             updatePauseUi();
         } catch (err) {
             if (worker) worker.terminate();
