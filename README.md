@@ -1,23 +1,4 @@
-<div align="center">
-
-<a href="https://github.com/DenverCoder1/readme-typing-svg"><img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=600&size=22&duration=3200&pause=900&color=38BDF8&center=true&vCenter=true&width=900&lines=peer2pair%3A+Resilient+LAN+%2B+P2P+Swarm+File+Transfer+%E2%80%A2+Java+21+%E2%80%A2+Spring+Boot+%E2%80%A2+WebRTC+%E2%80%A2+OPFS" alt="peer2pair: Resilient LAN + P2P Swarm File Transfer • Java 21 • Spring Boot • WebRTC • OPFS" /></a>
-
-<br />
-
-![Java 21](https://img.shields.io/badge/Java-21-blue?style=flat-square&logo=openjdk&logoColor=white)
-![Spring Boot 4.2.1](https://img.shields.io/badge/Spring%20Boot-4.2.1-6DB33F?style=flat-square&logo=springboot&logoColor=white)
-![WebRTC](https://img.shields.io/badge/Transport-WebRTC-333333?style=flat-square)
-![OPFS](https://img.shields.io/badge/Storage-OPFS-4C8EDA?style=flat-square)
-![Tests: 37 passing](https://img.shields.io/badge/Backend%20tests-37%20passing-brightgreen?style=flat-square)
-![License not specified](https://img.shields.io/badge/License-not%20specified-lightgrey?style=flat-square)
-
-**Private, resilient file delivery over your LAN or a browser-to-browser swarm—with no cloud file relay.**
-
-[Features](#features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Compatibility](#browser-and-device-compatibility) · [Manual Checks](#pre-production-manual-validation-checklist)
-
-</div>
-
-## What is peer2pair?
+## peer2pair
 
 peer2pair is a local-first file-sharing application built with Java 21 and Spring Boot 4.2.1. Use **LAN Mode** for sharing over the same Wi-Fi, or **Signaling P2P Swarm Mode** to coordinate browser peers that transfer data over WebRTC.
 
