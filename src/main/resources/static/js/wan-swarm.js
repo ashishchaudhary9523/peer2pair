@@ -60,6 +60,7 @@
     let bytesDownloaded = 0;
     let activeOutputStore = null;
     let activeEncCache = null;
+    const auxiliaryOutputStores = new Set();
     let retryTimer = null;
     let statsTimer = null;
     let reconnectTimer = null;
@@ -636,6 +637,10 @@
             activeOutputStore = null;
             await (preserveFiles ? s.suspend() : s.cleanup());
         }
+        for (const store of auxiliaryOutputStores) {
+            await store.cleanup();
+        }
+        auxiliaryOutputStores.clear();
         if (activeEncCache) {
             const c = activeEncCache;
             activeEncCache = null;
@@ -2206,33 +2211,33 @@
         const received = [];
         for (const entry of entries) {
             let blob = finalFile.slice(entry.offset, entry.offset + entry.size);
+            let actualSha256;
             if (entry.compression === 'gzip') {
                 if (typeof DecompressionStream !== 'function') {
                     throw new Error(`This browser cannot decompress ${entry.fileName}; no files were made available to save.`);
                 }
-                const reader = blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
-                const chunks = [];
-                let decompressedSize = 0;
+                const outputStore = await window.FileStore.createOutputStore({
+                    fileName: entry.fileName,
+                    mimeType: entry.mimeType || 'application/octet-stream',
+                    chunkSize: 1024 * 1024,
+                    totalSize: entry.originalSize,
+                    prefix: 'swarm-file'
+                });
+                auxiliaryOutputStores.add(outputStore);
                 try {
-                    while (true) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        decompressedSize += value.byteLength;
-                        if (decompressedSize > entry.originalSize) {
-                            await reader.cancel();
-                            throw new Error(`Decompressed ${entry.fileName} exceeded its declared size; no files were made available to save.`);
-                        }
-                        chunks.push(value);
-                    }
-                } finally {
-                    reader.releaseLock();
+                    await outputStore.writeStream(blob.stream().pipeThrough(new DecompressionStream('gzip')));
+                    blob = await outputStore.finalize();
+                    actualSha256 = await outputStore.verifyFullSha256(blob, entry.fileSha256);
+                } catch (err) {
+                    auxiliaryOutputStores.delete(outputStore);
+                    await outputStore.cleanup();
+                    throw err;
                 }
-                blob = new Blob(chunks, { type: entry.mimeType || 'application/octet-stream' });
             }
             if (blob.size !== entry.originalSize) {
                 throw new Error(`The reconstructed ${entry.fileName} has the wrong size; no files were made available to save.`);
             }
-            const actualSha256 = await hashBlobSha256(blob);
+            actualSha256 = actualSha256 || await hashBlobSha256(blob);
             if (!/^[a-f0-9]{64}$/i.test(entry.fileSha256 || '')
                     || actualSha256 !== entry.fileSha256.toLowerCase()) {
                 throw new Error(`The reconstructed ${entry.fileName} failed its SHA-256 check; no files were made available to save.`);

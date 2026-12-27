@@ -8,6 +8,7 @@
     'use strict';
 
     const FULL_HASH_MAX_BYTES = 100 * 1024 * 1024; // 100 MiB cap for extra in-memory full-file hash
+    const MAX_MEMORY_FALLBACK_BYTES = 128 * 1024 * 1024;
     const HOT_CACHE_MAX_ENTRIES = 64; // ~4 MiB hot cache for encrypted swarm forwarding
     const TMP_DIR_NAME = 'omnidrop-tmp';
 
@@ -176,9 +177,6 @@
                 console.log(`[OmniDrop] Output store opened (mode=${mode}, backend=${backend}, totalSize=${totalSize}, chunkSize=${chunkSize}, file=${tempName}, resumed=${preserveExisting})`);
             } catch (err) {
                 console.warn('[OmniDrop] OPFS output store unavailable, falling back to memory:', err);
-                if (totalSize > 128 * 1024 * 1024) {
-                    throw new Error('OPFS is unavailable and this file is too large for a safe in-memory buffer. Use Chrome/Edge/Firefox on HTTPS or localhost.');
-                }
                 if (syncHandleId !== null) {
                     try { await callOpfsWorker({ type: 'close', handleId: syncHandleId, remove: true }); } catch (__) {}
                     syncHandleId = null;
@@ -191,6 +189,9 @@
                 mode = 'memory';
                 backend = 'memory';
             }
+        }
+        if (backend === 'memory' && totalSize > MAX_MEMORY_FALLBACK_BYTES) {
+            throw new Error('OPFS is unavailable and this file is too large for a safe in-memory buffer. Use Chrome/Edge/Firefox on HTTPS or localhost.');
         }
 
         function recordWrittenChunk(index, byteLength) {
@@ -265,6 +266,53 @@
                 memoryChunks[index] = buffer;
                 recordWrittenChunk(index, byteLength);
                 return Promise.resolve();
+            },
+            async writeStream(stream) {
+                if (cleaned) {
+                    throw new Error('Temporary file store was already cleared.');
+                }
+                const reader = stream.getReader();
+                const chunk = new Uint8Array(chunkSize);
+                let chunkLength = 0;
+                let totalBytes = 0;
+                let index = 0;
+                try {
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        totalBytes += value.byteLength;
+                        if (totalBytes > totalSize) {
+                            throw new Error(`Stream exceeds declared output size (${totalSize} bytes).`);
+                        }
+                        let offset = 0;
+                        while (offset < value.byteLength) {
+                            const take = Math.min(chunkSize - chunkLength, value.byteLength - offset);
+                            chunk.set(value.subarray(offset, offset + take), chunkLength);
+                            chunkLength += take;
+                            offset += take;
+                            if (chunkLength === chunkSize) {
+                                await store.writeChunk(index++, chunk.slice(0, chunkLength));
+                                chunk.fill(0, 0, chunkLength);
+                                chunkLength = 0;
+                            }
+                        }
+                    }
+                    if (chunkLength > 0) {
+                        await store.writeChunk(index, chunk.slice(0, chunkLength));
+                    }
+                    if (totalBytes !== totalSize) {
+                        throw new Error(`Stream size mismatch (${totalBytes} bytes; expected ${totalSize}).`);
+                    }
+                    return totalBytes;
+                } catch (err) {
+                    try {
+                        await reader.cancel(err);
+                    } catch (_) {}
+                    throw err;
+                } finally {
+                    chunk.fill(0);
+                    reader.releaseLock();
+                }
             },
             async verifyChunks(bitmap, expectedHashes) {
                 const verified = new Uint8Array(bitmap ? bitmap.length : 0);
