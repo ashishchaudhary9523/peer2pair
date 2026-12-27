@@ -5,8 +5,9 @@ Step-by-step setup, architecture, and troubleshooting: [TUTORIAL.md](TUTORIAL.md
 OmniDrop is a high-speed, secure local and internet file sharing tool built with Spring Boot 4.2.1 and Java 21.
 
 ## Features
-- **LAN Mode:** Zero-config sharing over Wi-Fi with ephemeral TLS and mDNS.
-- **Signaling Mode:** WebRTC-based internet sharing.
+- **LAN Mode:** QR/PIN sharing over Wi-Fi using ephemeral TLS; mDNS is optional and disabled by default.
+- **Signaling Mode:** WebRTC peer-to-peer swarm sharing with multi-file/folder batches, transfer queue, optional gzip, rarest-first scheduling, peer-health-aware concurrency, and receiver forwarding controls.
+- **Integrity and recovery:** Streaming SHA-256 verification, OPFS-backed chunk storage and journaled resume, explicit transfer states, and JSON/text/print receipts after verification.
 - **Security:** AES-256-GCM chunk-based encryption, DNS rebinding protection, rate limiting.
 
 ## Build
@@ -17,19 +18,36 @@ OmniDrop is a high-speed, secure local and internet file sharing tool built with
 ## Run
 ### LAN Mode
 ```bash
-java -jar target/codeBase-0.0.1-SNAPSHOT.jar --mode=lan --file=/path/to/file
+./mvnw spring-boot:run
 ```
+Open `https://127.0.0.1:8443/host`, accept the ephemeral certificate warning for the current server run, and upload a file from the host dashboard. The host dashboard is loopback-only.
 
 ### Signaling Mode
 ```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments="--mode=signaling"
+```
+Open `http://localhost:8080/`. Runtime configuration is in `src/main/resources/application*.properties`; `--mode=lan` (the default) and `--mode=signaling` select their profiles.
+
+To run a packaged JAR:
+```bash
+./mvnw -B package
 java -jar target/codeBase-0.0.1-SNAPSHOT.jar --mode=signaling
 ```
+
+## Automated checks
+```bash
+./mvnw -B test
+./scripts/test-js.sh
+git diff --check
+```
+The backend suite currently contains 37 tests. These checks do not replace the manual release validation listed below and in [TUTORIAL.md](TUTORIAL.md).
 
 ## Signaling Server (Optional Coturn)
 For WAN mode in restricted networks, a Coturn server is recommended.
 ```bash
 docker run -d --network=host coturn/coturn
 ```
+See [docs/COTURN-SETUP.md](docs/COTURN-SETUP.md) for production-oriented relay configuration and manual verification.
 
 ## Browser and device compatibility
 
@@ -44,7 +62,7 @@ These are practical expectations for current browser releases, not minimum-versi
 | Safari on iOS | Available in recent releases; quota and backgrounding are restrictive | Not assumed; fallback is used when unavailable | Available while the page is active | Limited by the Files picker; try multi-file selection |
 | Chrome on Android | Commonly available on HTTPS | Worker fast path available on supported devices | Available while the page is active | Device-picker dependent; multi-file selection is the fallback |
 
-`SyncAccessHandle` is an optimization, not a requirement: OmniDrop tries it in a worker, then uses an OPFS writable stream, then a bounded in-memory fallback. Large transfers need HTTPS/localhost and usable OPFS storage. Signaling-mode WebRTC may also need a reachable TURN relay on restrictive networks.
+`SyncAccessHandle` is an optimization, not a requirement: OmniDrop tries it in a worker, then uses an OPFS writable stream, then an in-memory output fallback capped at 128 MiB. Larger transfers require OPFS. Large transfers need HTTPS/localhost and usable browser storage. Signaling-mode WebRTC may also need a reachable TURN relay on restrictive networks.
 
 **Mobile and PWA limits:** The browser client does not currently ship an installable/offline PWA shell. A phone or tablet can join a transfer, but it cannot host the Spring Boot server from its browser; run the server on a computer or other host. Mobile operating systems may pause background tabs and may require a user tap to save/share files, so keep OmniDrop open during transfers. LAN mode uses an ephemeral self-signed certificate; accept its warning for each server restart.
 
@@ -62,5 +80,6 @@ If a receiver cannot connect, confirm both devices are on the same Wi-Fi/subnet 
 - [ ] During a LAN transfer, temporarily disconnect Wi-Fi or stop the server; confirm the transfer fails or pauses visibly without offering a falsely verified file. Reconnect and retry/resume, then confirm the final file hash.
 - [ ] During a swarm transfer, disconnect one receiver/peer and restore it; verify retries/reassignment and final SHA-256. Exercise a bad/corrupt chunk through a controlled test proxy or test build and confirm it is rejected and never advertised as verified.
 - [ ] Stop the server while a client connection is open; confirm shutdown completes within the configured 20-second lifecycle phase timeout and a restart can bind the port.
+- [ ] Run a current dependency vulnerability scan and review production network/TLS deployment policy; no automated dependency scan is run by the commands above.
 
 The automated backend and JavaScript suites do not replace these real-device, network-isolation, TURN, large-file, or fault-injection checks. A dependency vulnerability scan and review of the production deployment/network policy are also still required before a production-readiness claim.

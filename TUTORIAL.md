@@ -1,6 +1,6 @@
 # OmniDrop Tutorial
 
-This guide documents the complete, local-first OmniDrop implementation. Both **LAN Mode** and **Signaling Peer-to-Peer Swarm Mode** work end to end, share a single cross-language AES-256-GCM chunk crypto contract and browser crypto worker, and use Origin Private File System (OPFS) temporary storage with an automatic in-memory `Blob` fallback.
+This guide documents OmniDrop's implemented, local-first flows. **LAN Mode** shares through the host's encrypted scratch file over HTTPS; **Signaling Peer-to-Peer Swarm Mode** shares directly between browsers over WebRTC. Both use the same AES-256-GCM chunk contract and verify chunk and full-file SHA-256 hashes. Receivers prefer OPFS for temporary storage; the in-memory output fallback is capped at 128 MiB when OPFS is unavailable.
 
 ---
 
@@ -8,8 +8,8 @@ This guide documents the complete, local-first OmniDrop implementation. Both **L
 
 OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 4.2.1, and Reactor Netty WebFlux with `.properties` configuration only (no YAML).
 
-- **LAN Mode (`--mode=lan`, default):** Streams raw binary uploads from a loopback-only host dashboard (`/host`), encrypts each 64 KiB chunk into an ephemeral scratch file before writing anything to disk, serves encrypted slices via bounded positional `FileChannel` reads (safe beyond 2 GiB, ≤ 64 KiB + 16 bytes per request) over HTTPS (port `8443`), and pairs devices with a QR code (`#<secret>`) plus a rotating 4-digit PIN. Also includes a fixed engine-wide reverse Dropbox RAM inbox (`1 MiB`/entry, `50` entries max).
-- **Signaling P2P Swarm Mode (`--mode=signaling`):** Uses the server strictly for WebSocket matchmaking (`/ws/signal`) and ICE configuration (`/api/ice-config`). Zero file bytes ever touch the server. Peers exchange encrypted 64 KiB chunks directly over WebRTC `RTCDataChannel` using targeted signaling, rarest-first scheduling, zero-poisoning per-chunk verification, and OPFS-backed forwarding.
+- **LAN Mode (`--mode=lan`, default):** Streams a single raw binary upload from the loopback-only host dashboard (`/host`), encrypts 64 KiB chunks into an ephemeral scratch file, and serves encrypted chunks over HTTPS on port `8443`. Small encrypted scratch files may use a read-only `MappedByteBuffer`; larger files use bounded positional `FileChannel` reads, including offsets beyond 2 GiB. Receivers pair with a QR/link secret and rotating 4-digit PIN. Reverse Dropbox is a separate bounded host-RAM inbox (`1 MiB`/entry, `50` entries max).
+- **Signaling P2P Swarm Mode (`--mode=signaling`):** Uses the server for WebSocket matchmaking (`/ws/signal`) and ICE configuration (`/api/ice-config`) on port `8080`; file contents are sent peer-to-peer, not through the signaling server. Senders can queue multi-file batches or folders. Relative paths are retained in the manifest, but receivers save files individually. Optional gzip is used only for eligible files when it reduces size. Peers exchange encrypted chunks over WebRTC with rarest-first scheduling, chunk verification, health-aware concurrency, and opt-in receiver forwarding.
 
 ### Exact dependencies (`pom.xml`)
 
@@ -45,7 +45,7 @@ OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 
     │   │   │   ├── EphemeralTlsConfig.java               # In-memory Bouncy Castle X.509 cert on Netty (LAN mode).
     │   │   │   └── SecurityWebFilter.java                # Host check, loopback /host lock, Bucket4j, CSP & headers.
     │   │   ├── engine/
-    │   │   │   ├── ChunkCryptoEngine.java                # Streaming AES-256-GCM sealer, MappedByteBuffer, wipe & Dropbox flag.
+    │   │   │   ├── ChunkCryptoEngine.java                # Streaming AES-256-GCM sealer, mapped/positional chunk reads, wipe & Dropbox flag.
     │   │   │   ├── DropboxInboxService.java              # Bounded RAM inbox (1 MiB/entry, 50 entries max).
     │   │   │   ├── NetworkInterfaceProbe.java            # IPv4 detection, optional mDNS, ZXing QR PNG generator.
     │   │   │   └── RoomPinService.java                   # 15s HMAC PIN, lock, 3-strike IP ban, 20-seat cap, AtomicLong counters & SSE sink.
@@ -63,25 +63,34 @@ OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 
     │       └── static/
     │           ├── index.html                            # Combined LAN Receiver & Signaling Swarm UI (no inline handlers).
     │           └── js/
-    │               ├── app.js                            # Mode detection, tab router, hash parsing, button listeners.
-    │               ├── crypto-worker.js                  # Shared HKDF-SHA256 / AES-256-GCM encrypt & decrypt Web Worker.
-    │               ├── file-store.js                     # Reusable OPFS temporary storage + safe Blob fallback + Save/Share/Clear UI.
-    │               ├── lan-downloader.js                 # LAN 3-lane downloader, OPFS output, SHA-256 verify, Dropbox form.
-    │               ├── qr-mini.js                        # Offline, CSP-safe client-side QR code generator.
-    │               └── wan-swarm.js                      # Real WebRTC P2P Swarm engine (rarest-first, backpressure, OPFS cache).
-    └── test/
-        └── java/com/implementomnidrop/codebase/
-            ├── CodeBaseApplicationTests.java             # Default context smoke test.
-            ├── HostUploadAndStreamingTest.java           # HTTPS upload, decrypt, 413, Dropbox lifecycle, immediate verify SSE.
-            ├── LanModeTlsTest.java                       # Verifies /host is served over HTTPS.
-            ├── SecurityWebFilterTest.java                # Loopback lock, CSP, traversal checks.
-            ├── engine/
-            │   ├── ChunkCryptoEngineStreamingTest.java   # Streaming seal, buffer release, cancel, limit tests.
-            │   ├── ChunkCryptoEngineTest.java            # Round-trip encrypt & wipe test.
-            │   ├── NetworkInterfaceProbeTest.java        # Confirms mDNS is disabled by default in LAN profile.
-            │   └── RoomPinServiceTest.java               # PIN, seat cap, concurrent AtomicLong byte counter tests.
-            └── transport/wan/
-                └── SignalingModeTest.java                # /api/mode, /api/ice-config, targeted WS relay, room cap, oversize, cleanup.
+    │               ├── app.js                            # Mode detection, tab router, queue controls and status updates.
+    │               ├── connectivity.js                  # Network diagnostics and measured connection quality.
+    │               ├── crypto-worker.js                  # Shared HKDF-SHA256 / AES-256-GCM encrypt & decrypt worker.
+    │               ├── file-store.js                     # OPFS output/cache, bounded memory fallback and Save/Share/Clear UI.
+    │               ├── lan-downloader.js                 # LAN download, journaled resume, integrity checks and receipts.
+    │               ├── qr-mini.js                        # CSP-safe client-side QR code generator.
+    │               ├── sha256-stream.js                  # Incremental full-file SHA-256.
+    │               ├── transfer-intel.js                 # Transfer states, route/health helpers and verified receipts.
+    │               ├── transfer-journal.js               # IndexedDB resume journal and temporary-file cleanup.
+    │               ├── transfer-queue.js                 # Batch queue, duplicate policy and expiry planning.
+    │               └── wan-swarm.js                      # WebRTC swarm, health-aware scheduling, forwarding and integrity checks.
+    ├── test/
+    │   ├── java/com/implementomnidrop/codebase/
+    │   │   ├── CodeBaseApplicationTests.java             # Default context smoke test.
+    │   │   ├── HostUploadAndStreamingTest.java           # HTTPS upload, decrypt, 413, Dropbox lifecycle, immediate verify SSE.
+    │   │   ├── LanModeTlsTest.java                       # Verifies /host is served over HTTPS.
+    │   │   ├── Phase2HardeningTest.java                  # Security and hardening regressions.
+    │   │   ├── Phase3LanDiagnosticsTest.java             # LAN diagnostics and discovery behavior.
+    │   │   ├── SecurityWebFilterTest.java                # Loopback lock, CSP, traversal checks.
+    │   │   ├── engine/
+    │   │   │   ├── ChunkCryptoEngineStreamingTest.java   # Streaming seal, buffer release, cancel, limit tests.
+    │   │   │   ├── ChunkCryptoEngineTest.java            # Round-trip, wipe and >2 GiB offset test.
+    │   │   │   ├── NetworkInterfaceProbeTest.java        # Confirms mDNS is disabled by default in LAN profile.
+    │   │   │   └── RoomPinServiceTest.java               # PIN, seat cap, concurrent AtomicLong byte counter tests.
+    │   │   └── transport/wan/
+    │   │       ├── SignalingEphemeralTurnTest.java       # Short-lived TURN credential behavior.
+    │   │       └── SignalingModeTest.java                # /api/mode, /api/ice-config, targeted WS relay, room cap, oversize, cleanup.
+    │   └── js/omni-js-tests.js                           # Pure-JS integrity, connectivity, queue and transfer-intelligence tests.
 ```
 
 ---
@@ -93,33 +102,35 @@ OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 
 1. `CodeBaseApplication` activates `lan` when no `--mode` flag is given.
 2. `NetworkInterfaceProbe` selects an active non-loopback IPv4 interface (falling back to `127.0.0.1`). mDNS (`roomdrop.local`) is disabled by default (`omnidrop.mdns-enabled=false`) to avoid noisy multicast exceptions on macOS when pairing by IP/QR; when set to `true`, registration runs asynchronously and logs a single concise `WARN` line if multicast fails.
 3. `EphemeralTlsConfig` generates an in-memory 2048-bit RSA key pair and a 1-day self-signed X.509 certificate with SANs for `localhost`, `roomdrop.local`, `127.0.0.1`, and the detected LAN IP, and installs it directly on Reactor Netty (`server.ssl.enabled=false`).
-4. From `https://127.0.0.1:8443/host`, dragging/choosing a file sends a raw binary `application/octet-stream` `POST /host/upload` with URL-encoded `X-File-Name` and `X-File-Type`. Plaintext never hits disk: `ChunkCryptoEngine` hashes and encrypts each 65,536-byte chunk in memory before appending the ciphertext + 16-byte GCM tag to a temporary `.enc` scratch file.
-5. After sealing, the `.enc` file is mapped read-only via `MappedByteBuffer`. Concurrent `GET /api/chunk/{index}` requests slice lightweight `DataBuffer` views without copying the full file onto the Java heap.
+4. From `https://127.0.0.1:8443/host`, choose or drop one file. The browser streams a raw `application/octet-stream` `POST /host/upload`; plaintext is hashed and encrypted a chunk at a time before ciphertext plus the 16-byte GCM tag is appended to a temporary `.enc` scratch file.
+5. The server may map a scratch file no larger than the `MappedByteBuffer` limit; larger scratch files are served with bounded positional `FileChannel` reads. `GET /api/chunk/{index}` does not load the full encrypted file onto the Java heap, and long chunk offsets support files beyond 2 GiB.
 6. `RoomPinService` maintains a rotating 4-digit HMAC PIN (every 15 seconds), 3-strike per-IP ban, 20-seat cap, room lock toggle, and thread-safe `AtomicLong` / `AtomicInteger` byte and chunk counters.
 7. A receiver opens `https://<LAN-IP>:8443/#<secret>`, enters the PIN (`POST /api/join`), fetches `/api/manifest`, and downloads chunks across 3 concurrent lanes (with up to 2 retries per chunk).
-8. `crypto-worker.js` decrypts each chunk and verifies its SHA-256 hash. `file-store.js` streams decrypted chunks into **OPFS** (`navigator.storage.getDirectory()`) when available in a secure context, or falls back safely to an in-memory `Blob`.
+8. `crypto-worker.js` decrypts each chunk and verifies its SHA-256 hash. `file-store.js` writes decrypted chunks into **OPFS** (`navigator.storage.getDirectory()`) when available in a secure context. Without OPFS, the in-memory output fallback is limited to 128 MiB; larger transfers require OPFS. Storage quota information is shown when the browser exposes quota estimates.
 9. After all chunks verify (plus a true streaming full-file SHA-256 check for all file sizes via `sha256-stream.js`), the receiver posts to `POST /api/verify` with the computed SHA-256. The server rejects missing, malformed, or mismatched hashes (`400`/`422`) and rejects completion unless every chunk was requested (`409`). `RoomPinService` immediately triggers `/host/events` SSE so `/host` flips from `⏳ Streaming` to `✅ Verified` right away (backed by a 1-second recovery tick).
 10. The receiver sees persistent **`Save <filename>`**, **`Share / Save to Photos`** (when supported), and **`Clear Temporary Copy`** buttons. The host session wipes itself after 300 seconds (5 minutes) or immediately on **`Wipe Session`** (zero-filling and deleting the `.enc` file, resetting seats, and clearing that session's Dropbox inbox). The engine-wide Dropbox toggle persists across file replacements and wipes.
 
 ### Signaling Peer-to-Peer Swarm Mode end-to-end flow
 
-1. **Strong key separation:** When the Sender picks a file, `wan-swarm.js` generates:
+1. **Strong key separation:** When the Sender starts a queued batch, `wan-swarm.js` generates:
    - A 6-character unambiguous human-readable room code formatted `ABC-234` (display only; **not** used for room authorization).
    - `roomHash = SHA-256("OmniDrop:v2:room:" + secret)` derived from the 256-bit key and sent over `/ws/signal` strictly for matchmaking; the secret itself never leaves the browser. This raises room-join guessing from ~2^30 (code) to 2^256.
    - A 32-byte random Base64URL secret kept strictly in the URL fragment: `#code=ABC-234&key=<secret>` (never sent to the server; required to derive `roomHash`).
    - The 6-char code uses unbiased rejection sampling over the 32-character unambiguous alphabet.
    - A random 12-byte `baseIV` included in the peer-to-peer manifest.
    - The sender copies the full **Share Link** (or QR), which includes the 256-bit key needed both to decrypt and to authorize the signaling room.
-2. **Low-memory Sender preparation:** The Sender never reads the entire file into heap RAM at once. It slices the `File` lazily in 65,536-byte chunks (`file.slice(...)`), computes per-chunk SHA-256 hashes plus a true streaming full-file SHA-256 for every size (O(1) RAM), renders a client-side QR code via `qr-mini.js`, and keeps only a bounded 64-chunk (~4 MiB) LRU cache of encrypted chunks.
-3. **ICE & targeted WebSocket matchmaking:** Both Sender and Receivers fetch `iceServers` from `GET /api/ice-config` (gracefully defaulting to `[]` if unreachable so `localhost` host candidates still connect). They connect to `/ws/signal`, receive a server-generated `peerId` in `welcome`, and exchange `sdp-offer`, `sdp-answer`, and `ice-candidate` messages routed **strictly by `toPeerId`** with `fromPeerId` stamped server-side. Oversized messages (> 64 KiB), unknown types, invalid room hashes, and excess joins beyond `omnidrop.max-seats` are rejected.
-4. **WebRTC DataChannel mesh & glare handling:** Peers negotiate `RTCPeerConnection` + ordered binary `RTCDataChannel` (`omnidrop-swarm`) using deterministic polite/impolite glare handling based on `peerId` comparison. Senders accept up to 20 peers; receivers keep up to 6 active mesh connections.
-5. **Compact binary framing & rarest-first scheduler:** Control messages (`manifest`, Base64 bitfield `bitfield`, `have`, `request`, `complete`, `not-found`) travel as JSON text frames. Encrypted chunks travel as raw binary frames: `[0x01][4-byte BE chunkIndex][ciphertext + 16-byte GCM tag]` (zero Base64 bloat). Each receiver runs a **rarest-first** picker with random tie-breaking across peers, up to 16 in-flight requests per peer (up to 64 decrypting/writing chunks), and backpressure (`bufferedAmountLowThreshold = 1 MiB`, `MAX_BUFFERED_AMOUNT = 4 MiB`).
-6. **Zero swarm poisoning & OPFS forwarding:** When a receiver gets chunk `i` from *any* peer (sender or another receiver), `crypto-worker.js` decrypts and checks `chunkHashes[i]` **first**. Only after verification succeeds does the receiver:
+2. **Queue, batches and file selection:** Use **Add Files** or **Add Folder** to queue batches, then reorder, pause/resume, or remove queued batches. One batch can be active at a time; pausing the queue prevents another batch from starting but does not pause the active transfer. Duplicate handling is **Warn and keep both**, **Skip duplicates**, or **Replace queued duplicate**. Matching uses filename and size, with hashes when available. Folder-relative paths are retained in the manifest, but receivers save files individually and browsers do not recreate the source folders.
+3. **Optional compression and hashing:** The **Gzip compress eligible files when smaller** option skips known compressed image/audio/video/archive formats. If gzip is unavailable, fails, or produces a larger result, OmniDrop sends the original. Sender hashing uses file streams and bounded slices, computes per-file hashes and a streaming full-bundle SHA-256, and keeps a bounded 64-chunk (~4 MiB) encrypted LRU cache.
+4. **ICE & targeted WebSocket matchmaking:** Both sides request ICE configuration from `GET /api/ice-config` and connect to `/ws/signal`. The server assigns peer IDs and routes offer/answer/ICE messages to their specified peer. File bytes do not pass through the signaling server. If signaling or ICE configuration is unavailable, direct host-candidate connectivity may still work on permissive local networks; restricted networks may require TURN.
+5. **WebRTC mesh and scheduling:** Peers negotiate ordered binary data channels. Receivers select chunks using **rarest-first** scheduling with random tie-breaking and adapt request concurrency using measured peer health, including path, RTT, throughput and failures/timeouts where available. Backpressure bounds queued sends.
+6. **Compact binary frames:** Control messages travel as JSON text; encrypted chunks use compact binary frames containing a type byte, 4-byte chunk index, ciphertext, and 16-byte GCM tag. Bounded in-flight requests and channel backpressure limit queued data.
+7. **Zero swarm poisoning & OPFS forwarding:** When a receiver gets chunk `i` from *any* peer (sender or another receiver), `crypto-worker.js` decrypts and checks `chunkHashes[i]` **first**. Only after verification succeeds does the receiver:
    - Cache the verified **encrypted** chunk in `file-store.js`'s OPFS-backed slot cache (~4 MiB hot RAM LRU) so it can forward chunks to other peers at minimal RAM cost.
    - Write the **decrypted** chunk into the OPFS output file (or fallback `Blob`).
    - Broadcast `have(i)` to all open peers.
    - If verification fails, the chunk is discarded and re-requested from a different peer.
-7. **Fault tolerance & seeding:** Disconnected peers or requests timing out after 10 seconds (30-second hard cap) immediately release their pending slots for retry from another peer; signaling reconnects automatically with bounded exponential backoff. Once complete, the receiver verifies a true streaming full-file SHA-256 for all file sizes, displays **`Save <filename>`**, **`Share / Save to Photos`** (if supported), and **`Clear Temporary Copy`**, and continues seeding encrypted chunks while the tab remains open.
+8. **Fault tolerance & seeding:** Disconnected peers and timed-out requests release pending slots for retry; signaling reconnects with bounded backoff. If the original sender disconnects, connected receivers can continue exchanging chunks they already hold; completion depends on the connected swarm having every needed chunk. Once complete, each file is individually saveable; the browser does not recreate source folders. Receivers can keep seeding verified chunks while their tabs remain open.
+9. **Transfer status and receipts:** Accessible live status reports `QUEUED → CONNECTING → TRANSFERRING → PAUSED → RECONNECTING → VERIFYING → COMPLETED`, with `FAILED` and `CANCELLED` outcomes. A transfer need not visit every state in that sequence. Only after full-bundle and per-file integrity checks pass does OmniDrop offer JSON/text delivery receipts and a print action.
 
 ### Unified Cross-Language Crypto Contract (`ChunkCryptoEngine.java` ↔ `crypto-worker.js`)
 
@@ -144,6 +155,7 @@ OmniDrop is a zero-cloud file-sharing application built on Java 21, Spring Boot 
 ### Prerequisites
 - **JDK 21** installed and selected as your shell `JAVA_HOME` / IntelliJ Project SDK.
 - Use the checked-in Maven Wrapper (`./mvnw` on macOS/Linux, `mvnw.cmd` on Windows).
+- Configuration is in `src/main/resources/application*.properties`; profiles are selected with `--mode=lan` or `--mode=signaling`. The shared configuration enables graceful shutdown with a 20-second timeout per lifecycle phase.
 
 ### Running LAN Mode (default)
 
@@ -162,10 +174,11 @@ java -jar target/codeBase-0.0.1-SNAPSHOT.jar --mode=lan
 
 **Testing laptop → phone on LAN:**
 1. Open `https://127.0.0.1:8443/host` on your laptop.
-2. Accept the browser's self-signed certificate warning (one-time per server run, because `EphemeralTlsConfig` generates a fresh certificate on each boot).
+2. Confirm the URL is the expected local address, then use the browser's temporary **Advanced / Proceed** option if offered. `EphemeralTlsConfig` creates a new self-signed certificate on every start; repeat the warning acceptance after each restart. Do not disable certificate validation or install this short-lived certificate as a permanent trusted root.
 3. Drag or choose a file to seal and generate the QR code + 4-digit PIN.
-4. On your phone (same Wi-Fi), scan the QR code or open the copied LAN Join Link (`https://<LAN-IP>:8443/#<secret>`), accept the self-signed certificate warning, enter the 4-digit PIN, and tap **`Join Room`**.
-5. **Campus / corporate Wi-Fi tip:** If your phone cannot reach `https://<LAN-IP>:8443/`, the router likely has **AP Isolation** enabled. Turn on a **Mobile Hotspot**, connect your laptop to it, and restart OmniDrop so it detects the hotspot IPv4 address.
+4. On your phone (same Wi-Fi), scan the QR code or open the copied LAN Join Link (`https://<LAN-IP>:8443/#<secret>`), confirm the host address, use the temporary certificate-warning exception, enter the 4-digit PIN, and tap **`Join Room`**.
+5. If the phone cannot reach the host, confirm both devices are on the same Wi-Fi/subnet, the host address is current, and incoming TCP **8443** is permitted for Java on the host's private network. On macOS review **System Settings → Network → Firewall → Options**; on Windows allow Java through **Windows Defender Firewall** on the **Private** profile or add an inbound TCP 8443 rule. Do not expose the port on public networks.
+6. Guest, campus/corporate, and some mesh Wi-Fi networks enable **AP/client isolation**, which blocks device-to-device connections. Test on a trusted mobile hotspot with both devices connected, then restart OmniDrop to refresh the detected host IP.
 
 ### Running Signaling P2P Swarm Mode
 
@@ -182,14 +195,14 @@ java -jar target/codeBase-0.0.1-SNAPSHOT.jar --mode=signaling
 - Edit Run Configuration for `CodeBaseApplication` → **Program arguments:** `--mode=signaling`.
 
 **3-Tab Local Swarm Test (verifying true peer-to-peer chunk sharing):**
-1. Open **Tab 1** at `http://localhost:8080/`. Stay on **`Send a File`**, pick a file (e.g., 5–20 MB so you can watch chunks trade across peers), and wait for the code, key, QR, and share URL.
+1. Open **Tab 1** at `http://localhost:8080/`. In **`Send a File`**, use **Add Files** or **Add Folder**, review the queue and optional compression/duplicate policy, then click **Start Next Batch**. Wait for the code, key, QR, and share URL.
 2. Click **`Copy Share Link`** in Tab 1.
 3. Open **Tab 2** and paste the share link (`http://localhost:8080/#code=XXX-YYY&key=...`). Tab 2 auto-switches to **`Receive a File`**, fills both fields, connects, downloads, and stays open in **Seeding** mode.
 4. Open **Tab 3** and paste the **same** share link (or open Tab 2 and Tab 3 simultaneously right as Tab 1 starts!). Watch the stats line under the progress bar report **`X chunks from sender, Y from peers`**, confirming peer-to-peer swarming.
-5. In Tab 1, check the live peer list (`<shortId> • Seeding/Downloading • Direct`).
+5. In Tab 1, check the live peer list (`<shortId> • Seeding/Downloading • Direct`). To queue another batch, stop the active share before starting it.
 
 ### Switching cleanly between modes
-Stop the running server (`Ctrl+C` or IntelliJ Stop), then start it again with `--mode=lan` (port `8443`, HTTPS) or `--mode=signaling` (port `8080`, HTTP). Because `GET /api/mode` sends `Cache-Control: no-store`, refreshing the browser immediately switches UI modes without stale cache issues.
+Stop the running server (`Ctrl+C` or IntelliJ Stop), then start it again with `--mode=lan` (port `8443`, HTTPS) or `--mode=signaling` (port `8080`, HTTP). Shutdown is graceful and bounded by `spring.lifecycle.timeout-per-shutdown-phase=20s`; an open connection must not hold a lifecycle phase indefinitely. Because `GET /api/mode` sends `Cache-Control: no-store`, refreshing the browser switches modes without stale mode data.
 
 > **Future cross-network note:** `application-signaling.properties` preserves `STUN_URLS`, `TURN_URL`, `TURN_USER`, and `TURN_CREDENTIAL` environment variable hooks parsed by `GET /api/ice-config`. Local `localhost` testing works automatically even with blank STUN/TURN because WebRTC host candidates connect directly.
 
@@ -201,11 +214,11 @@ Stop the running server (`Ctrl+C` or IntelliJ Stop), then start it again with `-
 | --- | --- | --- |
 | Port / Protocol | `8443` / HTTPS (in-memory Bouncy Castle cert) | `8080` / HTTP locally (`ws:`/`wss:` signaling) |
 | Server sees file bytes? | Encrypted `.enc` chunks only (never plaintext) | **Zero bytes** (matchmaking JSON only) |
-| Transport | HTTP/1.1 or HTTP/2 `MappedByteBuffer` 3-lane download | WebRTC `RTCDataChannel` binary mesh (rarest-first) |
+| Transport | HTTPS, 3-lane encrypted chunk download; mapped for smaller files and positional `FileChannel` reads for larger files | WebRTC `RTCDataChannel` binary mesh (rarest-first) |
 | Pairing | QR (`#<secret>`) + rotating 15s 4-digit PIN | 6-char code (`ABC-234`) + 256-bit key in `#code=...&key=...` |
-| Receiver memory | OPFS disk buffer (or `Blob` fallback) | OPFS output + OPFS encrypted slot cache (~4 MiB hot RAM) |
+| Receiver storage | OPFS or in-memory output fallback capped at 128 MiB | OPFS output/cache where available; memory output fallback capped at 128 MiB |
 | Reverse upload | Fixed engine-wide Dropbox RAM inbox (1 MiB/entry) | Not applicable |
-| Multi-receiver scaling | All pull from host server | Receivers forward verified chunks to each other |
+| Multi-receiver scaling | All pull from host server | Receivers can forward verified chunks; a receiver toggle opts out |
 | Best for | Fast single-room laptop → phone sharing with PIN control | Browser-to-browser swarm distribution with zero server bytes |
 
 **Which mode should I choose?**
@@ -237,7 +250,10 @@ Stop the running server (`Ctrl+C` or IntelliJ Stop), then start it again with `-
 ### Signaling P2P Swarm (`/` in `signaling` mode)
 - **Tabs:** **`Send a File`** and **`Receive a File`**.
 - **Send a File:**
-  - **Dropzone (`Choose or Drop a File`):** Slices and hashes locally; never uploads file bytes.
+  - **Add Files / Add Folder:** Add one or more files as a batch, including folder selections where the browser supports them. Source-relative paths are kept in the manifest; downloads are offered as individual files.
+  - **Transfer queue:** Reorder batches with the up/down controls, pause/resume or remove queued batches, and use **Pause Queue** to stop the next batch from starting. Only one batch is active; stop its share before starting another.
+  - **Duplicate policy:** Choose **Warn and keep both**, **Skip duplicates**, or **Replace queued duplicate**. A name/size match is a possible duplicate; matching hashes can confirm an exact duplicate.
+  - **Gzip compress eligible files when smaller:** Optional; known compressed formats are skipped and the original is sent if compression is unavailable, fails, or is larger.
   - Displays **Join Code**, **Decryption Key**, client-side **QR code**, and read-only **Share URL**.
   - **`Copy Code`:** Copies the `ABC-234` room code.
   - **`Copy Key`:** Copies the Base64URL 256-bit decryption key (for manual joining without the QR/link).
@@ -247,11 +263,26 @@ Stop the running server (`Ctrl+C` or IntelliJ Stop), then start it again with `-
 - **Receive a File:**
   - **`6-character Room Code`** input (auto-filled when `#code=` is present).
   - **`Decryption Key (auto-filled from QR / share link)`** input (hidden automatically when `#key=` is present in the URL; shown for manual joins).
-  - **`Connect & Download`:** Joins `/ws/signal`, connects to the swarm, and starts rarest-first downloading.
+  - **`Connect & Download`:** Joins `/ws/signal`, connects to the swarm, and starts rarest-first downloading. Storage estimates warn when reported free quota is below recommended headroom; if reported free space is less than the required size, the transfer is rejected. If OPFS is unavailable, in-memory output is limited to 128 MiB.
   - **`Cancel`:** Stops active transfer and cleans up temporary storage.
+  - **`Pause` / `Resume`:** Finishes pending chunk work as needed, retains verified chunks, and continues later.
   - **`Retry`:** Reconnects and retries the transfer after disconnect or failure.
+  - **Forwarding checkbox:** Disable **Allow this device to forward verified chunks to other peers** to opt out of receiver forwarding.
   - Progress bar + live stats: `<pct>% • <speed> • <peers> peer(s) • <X> chunks from sender, <Y> from peers`.
-  - **`Save <filename>`**, **`Share / Save to Photos`** (when supported), and **`Clear Temporary Copy`**.
+  - **`Save <filename>`**, **`Share / Save to Photos`** (when supported), and **`Clear Temporary Copy`**. Files are saved separately; folder paths remain metadata only.
+  - After successful integrity checks, **Download Receipt (JSON)**, **Download Receipt (Text)**, and **Print Receipt** are available. Receipts include measured route details and file hashes; they do not prove identity or authorship.
+
+### Transfer states, resume and receipts
+
+Both transfer UIs expose the states `QUEUED`, `CONNECTING`, `TRANSFERRING`, `PAUSED`, `RECONNECTING`, `VERIFYING`, `COMPLETED`, `FAILED`, and `CANCELLED`. A normal path may move through `QUEUED → CONNECTING → TRANSFERRING → VERIFYING → COMPLETED`; pauses and connection loss can add `PAUSED` and `RECONNECTING`. Not every state is visited by every transfer.
+
+The IndexedDB journal stores resume metadata, completed-chunk bitmaps, and temporary OPFS names, not file contents, room keys, or seat tokens. On resume, saved chunks are rechecked before reuse. Canceled records and expired artifacts are removed during startup cleanup; journal entries expire after 24 hours and are capped at 40 records. Temporary files not associated with an active transfer are eligible for expiry cleanup.
+
+Peer-health scoring and route explanations use observed connection path, RTT, throughput, retries/failures, and loss when the browser exposes those measurements; they are not predictions or guarantees. A delivery receipt is generated only after integrity checks pass and records that received bytes matched the sender-declared SHA-256 manifest. It includes this scope disclaimer: **“This receipt proves only that the received file bytes matched the sender-declared SHA-256 manifest. It does NOT prove legal identity, authorship, or who operated the sending device.”**
+
+### Accessibility and platform limitations
+
+Controls are keyboard-operable where applicable; tab navigation supports keyboard keys, progress bars expose accessible values, and queue/transfer messages use live status regions. Browser APIs vary: folder pickers, OPFS `SyncAccessHandle`, storage quota estimates, WebRTC, and file sharing are runtime-dependent. See the compatibility table in [README.md](README.md); it describes current practical expectations, not guaranteed minimum versions. OmniDrop has no installable/offline PWA shell. Phones and tablets can join as browser peers but cannot host the Spring Boot server; mobile background suspension can interrupt transfers, so keep the page open.
 
 ---
 
@@ -264,7 +295,7 @@ Stop the running server (`Ctrl+C` or IntelliJ Stop), then start it again with `-
 | GET | `/api/mode` | `lan` | `Cache-Control: no-store` | Returns `mode`, `hasActiveSession`, `sessionId`, `locked`, `dropboxEnabled`, `isLoopback`. |
 | POST | `/api/join` | `lan` | Bucket4j (10/min/IP), PIN, lock, seat cap | Validates PIN, creates seat token, returns metadata + `baseIV` + `dropboxEnabled`. |
 | GET | `/api/manifest` | `lan` | Bearer seat token + session match | Returns file metadata, `fileSha256`, `baseIV`, `chunkHashes`. |
-| GET | `/api/chunk/{index}` | `lan` | Bearer seat token + session match | Streams encrypted chunk slice from `MappedByteBuffer`; increments `AtomicLong`. |
+| GET | `/api/chunk/{index}` | `lan` | Bearer seat token + session match | Reads one encrypted chunk from the mapped scratch file or positional `FileChannel`; increments `AtomicLong`. |
 | POST | `/api/verify` | `lan` | Bearer seat token + session match | Verifies final SHA-256 (`422` on mismatch); triggers immediate `/host/events` SSE push. |
 | POST | `/api/dropbox` | `lan` | Bearer token, Dropbox ON, Bucket4j (10/min/IP) | Raw `application/octet-stream` inbox upload (`1 MiB` max/entry, `50` max entries). |
 | GET | `/host` | `lan` | Loopback + Host header check | Host Dashboard HTML. |
@@ -299,6 +330,8 @@ Rate-limited via Bucket4j (`60` handshakes/min/IP). Max message payload: **64 Ki
 | --- | --- | --- | --- |
 | `application.properties` | `spring.application.name` | `omnidrop` | App name. |
 | `application.properties` | `server.address` | `0.0.0.0` | Bind address. |
+| `application.properties` | `server.shutdown` | `graceful` | Stop accepting new work and allow graceful server shutdown. |
+| `application.properties` | `spring.lifecycle.timeout-per-shutdown-phase` | `20s` | Bounds each graceful lifecycle shutdown phase. |
 | `application.properties` | `omnidrop.chunk-size-bytes` | `65536` | Plaintext chunk size (64 KiB). |
 | `application.properties` | `omnidrop.max-seats` | `20` | Max LAN seats / signaling peers per room. |
 | `application.properties` | `omnidrop.session-ttl-seconds` | `300` | Auto-wipe timer for LAN sessions (5 min). |
@@ -327,8 +360,9 @@ Rate-limited via Bucket4j (`60` handshakes/min/IP). Max message payload: **64 Ki
 - **Response headers:** `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`.
 - **DNS rebinding protection (LAN mode):** Only accepts `Host` matching active LAN IP, `127.0.0.1`, `localhost`, `[::1]`, or `roomdrop.local`.
 - **Path traversal rejection:** Requests containing `..` return `403`.
-- **OPFS fallback:** Some private-browsing contexts (e.g., older/private Safari sessions) restrict OPFS `createWritable()`. `file-store.js` detects failure automatically and falls back to an in-memory `Blob`.
+- **OPFS fallback and quota:** Some private-browsing contexts or browser versions restrict OPFS. `file-store.js` tries the worker `SyncAccessHandle`, then a writable-stream backend. If OPFS is unavailable, output can fall back to memory only up to 128 MiB; larger transfers require OPFS. When the browser reports quota, OmniDrop displays low-space warnings and blocks transfers when available storage is below the required size. Browser quota estimates are not guarantees.
 - **Full-file SHA-256 for all sizes:** `sha256-stream.js` computes an incremental FIPS 180-4 SHA-256 over `File.stream()` slices (1 MiB at a time), so integrity is never silently skipped for large files.
+- **Resume and cleanup:** IndexedDB journals verified chunk bitmaps and OPFS temporary names for resume; they do not contain transfer keys or file contents. Startup cleanup removes canceled/expired journal artifacts and old unreferenced temporary files. Records are retained for up to 24 hours, with a 40-entry cap.
 - **TURN credentials:** Configure `omnidrop.ice-servers.turn-shared-secret` (coturn `--use-auth-secret`) to issue short-lived HMAC-SHA1 credentials scoped to a room hash via `/api/ice-config?roomHash=...`. Static TURN credentials are disabled by default (`omnidrop.signaling.allow-static-turn-credentials=false`); set it to `true` only for a private test relay.
 - **LAN seat expiry:** Seat tokens expire after `omnidrop.seat-ttl-seconds` (default `300`), are pruned on `/api/join`, `/api/chunk`, `/api/verify`, `/api/dropbox`, `/api/manifest`, and dashboard events.
 - **Dropbox privacy:** Plaintext submissions live in host RAM until session wipe; enable the receiver's **E2EE** checkbox to upload AES-256-GCM ciphertext (IV prefixed to payload) that the host cannot read without the room secret.
@@ -339,9 +373,11 @@ Rate-limited via Bucket4j (`60` handshakes/min/IP). Max message payload: **64 Ki
 
 ### Automated tests
 ```bash
-./mvnw clean test
+./mvnw -B test
+./scripts/test-js.sh
+git diff --check
 ```
-Verifies LAN TLS, raw streaming upload, `413` limits, Dropbox toggle/inbox/SSE, immediate `/api/verify` SSE push, `AtomicLong` concurrency, mDNS default OFF, `SignalingController` ICE parsing, and targeted `/ws/signal` relay/cap/oversize/cleanup.
+The backend suite currently contains 37 tests. The Maven command verifies server, streaming, crypto, and signaling behavior; the JavaScript script runs the pure-JS checks and syntax-checks browser scripts. `git diff --check` checks patch whitespace. These automated checks do not constitute the real-device checks below.
 
 ### Quick `curl` smoke checks
 
@@ -358,19 +394,25 @@ curl -i http://127.0.0.1:8080/api/ice-config
 ```
 
 ### Real-device checklist
-- [ ] **LAN:** Upload a file on `/host`, scan QR on phone, enter rotating PIN, verify instant `✅ Verified` flip on `/host`, tap `Save <filename>` (and `Share / Save to Photos` if shown), then test `Clear Temporary Copy`.
+- [ ] **LAN:** Use a real second device on the same Wi-Fi; accept the ephemeral certificate warning after checking the host address, upload on `/host`, enter the rotating PIN, download, and compare the saved file's SHA-256.
+- [ ] **Large files:** Complete end-to-end transfers above 85 MB and above 2 GiB where storage permits; verify output size and SHA-256. Record browser, OS, and storage backend.
+- [ ] **Swarm:** Use real devices for a multi-file/folder batch; confirm relative paths in the receipt/manifest, files save individually, JSON/text/print receipts appear only after verification, and the receipt disclaimer is present.
+- [ ] **TURN and LAN isolation:** Verify a direct route and a relayed route on networks that require TURN. Test LAN on a network with client isolation or a guest network, then verify the same transfer on a trusted hotspot; confirm host-firewall rules are limited to the private network.
+- [ ] **Disconnect and corruption drills:** Interrupt LAN and swarm transfers, reconnect/retry/resume, and confirm final hashes. With a controlled proxy/test build, inject a corrupt chunk and verify it is rejected and never advertised as verified. Disconnect the sender and verify receivers continue only when the connected swarm has all needed chunks.
 - [ ] **Dropbox:** Toggle `Dropbox Mode: ON`, send a small file from phone, confirm it appears in the host RAM inbox and downloads intact, then toggle OFF and verify further uploads return `403`.
-- [ ] **3-Tab Swarm:** Run `--mode=signaling`, pick a multi-MB file in Tab 1, open the `#code=...&key=...` share link in Tabs 2 & 3, and verify `"chunks from sender, ... from peers"` increases.
+- [ ] **Shutdown:** Stop the server while a client connection is open and confirm shutdown completes within the configured 20-second lifecycle phase timeout; restart and confirm the port is available.
+- [ ] **Dependencies/deployment:** Run a current dependency vulnerability scan, review resulting advisories and mitigations, and assess production network exposure, TLS termination and firewall policy. This guide does not claim that a scan has been run or that deployment has been approved.
 
 ### Troubleshooting
 
 | Symptom | Likely Cause | Fix |
 | --- | --- | --- |
-| Browser shows "Your connection is not private" | Ephemeral self-signed TLS cert (LAN mode) | Expected on each startup; proceed/trust for the local session. |
-| Phone cannot reach `https://<LAN-IP>:8443` | Router AP Isolation / client isolation | Switch laptop & phone to a Mobile Hotspot and restart OmniDrop. |
+| Browser shows "Your connection is not private" | New ephemeral self-signed TLS certificate (LAN mode) | Check that the URL is the expected host, use the browser's temporary exception if offered, and repeat after restart. Do not disable certificate checks or permanently trust this short-lived certificate. |
+| Phone cannot reach `https://<LAN-IP>:8443` | Wrong subnet/IP, host firewall, or router AP/client isolation | Allow incoming TCP 8443 on the host's private network; check same Wi-Fi/subnet and current host IP. Guest/campus networks may isolate clients; try a trusted hotspot and restart OmniDrop. |
 | "Web Crypto unavailable" | Accessed over `http://<lan-ip>` instead of HTTPS or `localhost` | Use `https://` in LAN mode, or `http://localhost:8080` in Signaling mode. |
 | Download did not auto-save on mobile | Mobile browser blocked programmatic click | Tap the persistent **`Save <filename>`** or **`Share / Save to Photos`** button. |
-| Status says `in-memory Blob` instead of `OPFS` | Private browsing or restricted storage API | Normal automatic fallback; keep large transfers in a regular tab for OPFS. |
+| Status says `in-memory Blob` instead of `OPFS` | Private browsing or restricted storage API | The fallback is capped at 128 MiB. Use a regular supported browser context with OPFS for larger transfers. |
+| Low browser storage warning or transfer refused | Reported quota is low, or OPFS is unavailable for a transfer above the memory limit | Free browser storage, clear old OmniDrop temporary copies, and retry in a supported browser context. Quota estimates are browser-reported and can change. |
 | `403 Forbidden` on `/host` | Accessed from non-loopback IP or bad `Host` header | Open `/host` only from the host machine (`https://127.0.0.1:8443/host`). |
 | `403 Forbidden` on `/api/join` | Wrong/expired PIN, locked room, or 3-strike IP ban | Check the latest 15s PIN, unlock room, or re-upload / restart to clear ban. |
 | `404 Not Found` on `/api/manifest` or `/api/join` | No active session or 5-min TTL expired | Re-upload the file on `/host`. |
@@ -380,3 +422,4 @@ curl -i http://127.0.0.1:8080/api/ice-config
 | Signaling asks for "Decryption Key" | Opened `#code=...` without `#key=` or typed code manually | Click **`Copy Key`** on the Sender tab and paste it, or use the full share link/QR. |
 | `409` on `/api/verify` | Reported completion without requesting all chunks | Re-download missing chunks before marking the seat complete. |
 | Signaling room join fails after restart/copy error | Room hash is derived from the 256-bit key, not the 6-char code | Re-copy the full Share Link/QR or paste the exact Decryption Key. |
+| Canceled/old transfer files remain temporarily | Browser storage cleanup runs on startup and expires old records/artifacts | Reload OmniDrop to run cleanup; expired/canceled journal entries and old orphaned OPFS files are eligible for removal. |
